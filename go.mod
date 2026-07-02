@@ -8,6 +8,7 @@ require (
 	github.com/natefinch/lumberjack v2.0.0+incompatible
 	github.com/prometheus/client_golang v1.15.0
 	github.com/rs/zerolog v1.35.1
+	github.com/xssnick/tonutils-go v1.17.1-0.20260702051036-6a908eb52a8d
 )
 
 require (
@@ -37,7 +38,6 @@ require (
 	github.com/prometheus/procfs v0.9.0 // indirect
 	github.com/rogpeppe/go-internal v1.9.0 // indirect
 	github.com/xssnick/raptorq v1.4.0 // indirect
-	github.com/xssnick/tonutils-go v1.17.1-0.20260702051036-6a908eb52a8d // indirect
 	golang.org/x/exp v0.0.0-20230626212559-97b1e661b5df // indirect
 	golang.org/x/sys v0.44.0 // indirect
 	golang.org/x/text v0.14.0 // indirect
