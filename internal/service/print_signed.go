@@ -1,4 +1,4 @@
-package main
+package service
 
 import (
 	"context"
@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"dht-server/internal/config"
+	"dht-server/internal/dht"
 
 	"github.com/xssnick/tonutils-go/adnl/address"
-	"github.com/xssnick/tonutils-go/adnl/dht"
 	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/liteclient"
 )
@@ -44,7 +44,7 @@ type signedDHTAddressJSON struct {
 
 const unknownDHTNetworkID = int32(-1)
 
-func printSignedNode(ctx context.Context, configPath string, globalConfigURL string, replaceGlobalConfig bool, out io.Writer) error {
+func PrintSignedNode(ctx context.Context, configPath string, globalConfigURL string, replaceGlobalConfig bool, out io.Writer) error {
 	result, err := config.LoadOrCreate(ctx, configPath, config.DetectExternalIP)
 	if err != nil {
 		return err

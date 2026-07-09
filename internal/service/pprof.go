@@ -1,7 +1,8 @@
-package main
+package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	_ "net/http/pprof"
 	"time"
@@ -31,10 +32,8 @@ func startPprof(ctx context.Context, addr string) {
 	go func() {
 		log.Info().
 			Str("pprof_addr", addr).
-			Str("heap_url", "http://"+addr+"/debug/pprof/heap").
-			Str("profile_url", "http://"+addr+"/debug/pprof/profile").
 			Msg("started pprof server")
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error().Err(err).Str("pprof_addr", addr).Msg("pprof server stopped")
 		}
 	}()

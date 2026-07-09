@@ -1,12 +1,13 @@
-package main
+package service
 
 import (
 	"crypto/ed25519"
 	"net"
 	"testing"
 
+	"dht-server/internal/dht"
+
 	"github.com/xssnick/tonutils-go/adnl/address"
-	"github.com/xssnick/tonutils-go/adnl/dht"
 	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/liteclient"
 )

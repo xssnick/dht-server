@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	storage "github.com/cockroachdb/pebble"
+	"dht-server/internal/dht"
+	storage "github.com/cockroachdb/pebble/v2"
 	"github.com/xssnick/tonutils-go/adnl/address"
-	"github.com/xssnick/tonutils-go/adnl/dht"
 	"github.com/xssnick/tonutils-go/adnl/keys"
 )
 
@@ -167,6 +167,34 @@ func TestStoreRoutingNodesNoopWhenStorageDisabled(t *testing.T) {
 	}
 	if len(nodes) != 0 {
 		t.Fatalf("routing nodes = %d, want 0", len(nodes))
+	}
+}
+
+func TestStoreCloseDoesNotWaitForRunningFlush(t *testing.T) {
+	dir := t.TempDir()
+
+	store, err := Open(dir, 3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store.flushMx.Lock()
+	done := make(chan struct{})
+	go func() {
+		_ = store.Close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		store.flushMx.Unlock()
+		t.Fatal("store close waited for running flush")
+	}
+
+	store.flushMx.Unlock()
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

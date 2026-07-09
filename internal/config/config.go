@@ -18,18 +18,25 @@ import (
 )
 
 const (
-	DefaultListenAddr           = "0.0.0.0:6302"
-	DefaultPublicAddr           = "127.0.0.1:6302"
-	DefaultGlobalConfigPath     = "global.config.json"
-	DefaultGlobalConfigURL      = "https://ton-blockchain.github.io/global.config.json"
-	DefaultStoragePath          = "data/db"
-	DefaultMaxKeys              = 3_000_000
-	DefaultSelfPublishTTL       = time.Hour
-	DefaultSelfPublishInterval  = time.Minute
-	DefaultStoreLimitPerSecond  = 5
-	DefaultStoreLimitBurst      = 500
-	DefaultStorageFlushInterval = time.Minute
-	DefaultMetricsNamespace     = "dht_server"
+	DefaultListenAddr             = "0.0.0.0:6302"
+	DefaultPublicAddr             = "127.0.0.1:6302"
+	DefaultGlobalConfigPath       = "global.config.json"
+	DefaultGlobalConfigURL        = "https://ton-blockchain.github.io/global.config.json"
+	DefaultStoragePath            = "data/db"
+	DefaultMaxKeys                = 3_000_000
+	DefaultSelfPublishTTL         = time.Hour
+	DefaultSelfPublishInterval    = time.Minute
+	DefaultStoreLimitPerSecond    = 5
+	DefaultStoreLimitBurst        = 500
+	DefaultStorageFlushInterval   = time.Minute
+	DefaultMetricsNamespace       = "dht_server"
+	DefaultDHTStartupFillTargets  = 256
+	DefaultDHTStartupFillWorkers  = 8
+	DefaultDHTStartupCrawlQueries = 64
+	DefaultDHTFillTargets         = 16
+	DefaultDHTFillWorkers         = 4
+	DefaultDHTFillCrawlQueries    = 16
+	DefaultDHTFillInterval        = 10 * time.Second
 
 	globalConfigHTTPTimeout = 30 * time.Second
 	externalIPHTTPTimeout   = 5 * time.Second
@@ -47,6 +54,7 @@ type Config struct {
 	Storage             StorageConfig `json:"storage"`
 	StoreRateLimit      RateLimit     `json:"store_rate_limit"`
 	Metrics             MetricsConfig `json:"metrics"`
+	DHT                 DHTConfig     `json:"dht"`
 }
 
 type StorageConfig struct {
@@ -65,6 +73,16 @@ type MetricsConfig struct {
 	Enabled    bool   `json:"enabled"`
 	ListenAddr string `json:"listen_addr"`
 	Namespace  string `json:"namespace"`
+}
+
+type DHTConfig struct {
+	StartupFillTargets  int      `json:"startup_fill_targets"`
+	StartupFillWorkers  int      `json:"startup_fill_workers"`
+	StartupCrawlQueries int      `json:"startup_crawl_queries"`
+	FillTargets         int      `json:"fill_targets"`
+	FillWorkers         int      `json:"fill_workers"`
+	FillCrawlQueries    int      `json:"fill_crawl_queries"`
+	FillInterval        Duration `json:"fill_interval"`
 }
 
 func (s StorageConfig) IsEnabled() bool {
@@ -163,6 +181,15 @@ func Default() (*Config, error) {
 		Metrics: MetricsConfig{
 			Namespace: DefaultMetricsNamespace,
 		},
+		DHT: DHTConfig{
+			StartupFillTargets:  DefaultDHTStartupFillTargets,
+			StartupFillWorkers:  DefaultDHTStartupFillWorkers,
+			StartupCrawlQueries: DefaultDHTStartupCrawlQueries,
+			FillTargets:         DefaultDHTFillTargets,
+			FillWorkers:         DefaultDHTFillWorkers,
+			FillCrawlQueries:    DefaultDHTFillCrawlQueries,
+			FillInterval:        Duration{Duration: DefaultDHTFillInterval},
+		},
 	}
 	return cfg, nil
 }
@@ -241,6 +268,27 @@ func (c *Config) ApplyDefaults() {
 	if c.Metrics.Namespace == "" {
 		c.Metrics.Namespace = DefaultMetricsNamespace
 	}
+	if c.DHT.StartupFillTargets == 0 {
+		c.DHT.StartupFillTargets = DefaultDHTStartupFillTargets
+	}
+	if c.DHT.StartupFillWorkers == 0 {
+		c.DHT.StartupFillWorkers = DefaultDHTStartupFillWorkers
+	}
+	if c.DHT.StartupCrawlQueries == 0 {
+		c.DHT.StartupCrawlQueries = DefaultDHTStartupCrawlQueries
+	}
+	if c.DHT.FillTargets == 0 {
+		c.DHT.FillTargets = DefaultDHTFillTargets
+	}
+	if c.DHT.FillWorkers == 0 {
+		c.DHT.FillWorkers = DefaultDHTFillWorkers
+	}
+	if c.DHT.FillCrawlQueries == 0 {
+		c.DHT.FillCrawlQueries = DefaultDHTFillCrawlQueries
+	}
+	if c.DHT.FillInterval.Duration == 0 {
+		c.DHT.FillInterval.Duration = DefaultDHTFillInterval
+	}
 }
 
 func (c *Config) Validate() error {
@@ -288,6 +336,27 @@ func (c *Config) Validate() error {
 	}
 	if !validMetricsNamespace(c.Metrics.Namespace) {
 		return fmt.Errorf("metrics.namespace must match [A-Za-z_][A-Za-z0-9_]*")
+	}
+	if c.DHT.StartupFillTargets <= 0 {
+		return fmt.Errorf("dht.startup_fill_targets must be > 0")
+	}
+	if c.DHT.StartupFillWorkers <= 0 {
+		return fmt.Errorf("dht.startup_fill_workers must be > 0")
+	}
+	if c.DHT.StartupCrawlQueries <= 0 {
+		return fmt.Errorf("dht.startup_crawl_queries must be > 0")
+	}
+	if c.DHT.FillTargets <= 0 {
+		return fmt.Errorf("dht.fill_targets must be > 0")
+	}
+	if c.DHT.FillWorkers <= 0 {
+		return fmt.Errorf("dht.fill_workers must be > 0")
+	}
+	if c.DHT.FillCrawlQueries <= 0 {
+		return fmt.Errorf("dht.fill_crawl_queries must be > 0")
+	}
+	if c.DHT.FillInterval.Duration <= 0 {
+		return fmt.Errorf("dht.fill_interval must be > 0")
 	}
 	return nil
 }

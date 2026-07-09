@@ -1,4 +1,4 @@
-package main
+package service
 
 import (
 	"errors"
@@ -7,11 +7,11 @@ import (
 	"net/netip"
 
 	"dht-server/internal/config"
+	"dht-server/internal/dht"
 
 	"github.com/kevinms/leakybucket-go"
 	"github.com/rs/zerolog/log"
 	"github.com/xssnick/tonutils-go/adnl"
-	"github.com/xssnick/tonutils-go/adnl/dht"
 )
 
 var errStoreRateLimited = errors.New("store rate limit exceeded")

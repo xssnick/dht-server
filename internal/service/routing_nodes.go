@@ -1,10 +1,11 @@
-package main
+package service
 
 import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/xssnick/tonutils-go/adnl/dht"
+	"dht-server/internal/dht"
+
 	"github.com/xssnick/tonutils-go/liteclient"
 )
 

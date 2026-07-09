@@ -47,6 +47,27 @@ func TestLoadOrCreateCreatesDefaultConfig(t *testing.T) {
 	if cfg.Metrics.Namespace != DefaultMetricsNamespace {
 		t.Fatalf("metrics namespace = %q, want %q", cfg.Metrics.Namespace, DefaultMetricsNamespace)
 	}
+	if cfg.DHT.StartupFillTargets != DefaultDHTStartupFillTargets {
+		t.Fatalf("dht startup fill targets = %d, want %d", cfg.DHT.StartupFillTargets, DefaultDHTStartupFillTargets)
+	}
+	if cfg.DHT.StartupFillWorkers != DefaultDHTStartupFillWorkers {
+		t.Fatalf("dht startup fill workers = %d, want %d", cfg.DHT.StartupFillWorkers, DefaultDHTStartupFillWorkers)
+	}
+	if cfg.DHT.StartupCrawlQueries != DefaultDHTStartupCrawlQueries {
+		t.Fatalf("dht startup crawl queries = %d, want %d", cfg.DHT.StartupCrawlQueries, DefaultDHTStartupCrawlQueries)
+	}
+	if cfg.DHT.FillTargets != DefaultDHTFillTargets {
+		t.Fatalf("dht fill targets = %d, want %d", cfg.DHT.FillTargets, DefaultDHTFillTargets)
+	}
+	if cfg.DHT.FillWorkers != DefaultDHTFillWorkers {
+		t.Fatalf("dht fill workers = %d, want %d", cfg.DHT.FillWorkers, DefaultDHTFillWorkers)
+	}
+	if cfg.DHT.FillCrawlQueries != DefaultDHTFillCrawlQueries {
+		t.Fatalf("dht fill crawl queries = %d, want %d", cfg.DHT.FillCrawlQueries, DefaultDHTFillCrawlQueries)
+	}
+	if cfg.DHT.FillInterval.Duration != DefaultDHTFillInterval {
+		t.Fatalf("dht fill interval = %s, want %s", cfg.DHT.FillInterval.Duration, DefaultDHTFillInterval)
+	}
 	if _, err = cfg.PrivateKey(); err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +114,27 @@ func TestLoadOrCreateCreatesDefaultConfig(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"namespace": "dht_server"`) {
 		t.Fatalf("generated config does not contain metrics namespace: %s", data)
+	}
+	if !strings.Contains(string(data), `"startup_fill_targets": 256`) {
+		t.Fatalf("generated config does not contain dht startup fill targets: %s", data)
+	}
+	if !strings.Contains(string(data), `"startup_fill_workers": 8`) {
+		t.Fatalf("generated config does not contain dht startup fill workers: %s", data)
+	}
+	if !strings.Contains(string(data), `"startup_crawl_queries": 64`) {
+		t.Fatalf("generated config does not contain dht startup crawl queries: %s", data)
+	}
+	if !strings.Contains(string(data), `"fill_targets": 16`) {
+		t.Fatalf("generated config does not contain dht fill targets: %s", data)
+	}
+	if !strings.Contains(string(data), `"fill_workers": 4`) {
+		t.Fatalf("generated config does not contain dht fill workers: %s", data)
+	}
+	if !strings.Contains(string(data), `"fill_crawl_queries": 16`) {
+		t.Fatalf("generated config does not contain dht fill crawl queries: %s", data)
+	}
+	if !strings.Contains(string(data), `"fill_interval": 10`) {
+		t.Fatalf("generated config does not contain dht fill interval seconds: %s", data)
 	}
 	if strings.Contains(string(data), "max_values") {
 		t.Fatalf("generated config contains old max_values name: %s", data)

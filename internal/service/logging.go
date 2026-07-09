@@ -1,4 +1,4 @@
-package main
+package service
 
 import (
 	"encoding/json"
@@ -9,10 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"dht-server/internal/dht"
+
 	"github.com/natefinch/lumberjack"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"github.com/xssnick/tonutils-go/adnl/dht"
 )
 
 const (
@@ -21,30 +22,30 @@ const (
 	defaultLogFileMaxAgeDays = 30
 )
 
-type logOptions struct {
+type LogOptions struct {
 	Verbosity string
 	Types     string
 	JSON      bool
 	FilePath  string
-	File      logFileOptions
+	File      LogFileOptions
 }
 
-type logFileOptions struct {
+type LogFileOptions struct {
 	MaxSizeMB  int
 	MaxBackups int
 	MaxAgeDays int
 	Compress   bool
 }
 
-func defaultLogFileOptions() logFileOptions {
-	return logFileOptions{
+func DefaultLogFileOptions() LogFileOptions {
+	return LogFileOptions{
 		MaxSizeMB:  defaultLogFileMaxSizeMB,
 		MaxBackups: defaultLogFileMaxBackups,
 		MaxAgeDays: defaultLogFileMaxAgeDays,
 	}
 }
 
-func setupLogger(opts logOptions) (*lumberjack.Logger, error) {
+func SetupLogger(opts LogOptions) (*lumberjack.Logger, error) {
 	level, err := parseLogLevel(opts.Verbosity)
 	if err != nil {
 		return nil, err
@@ -141,7 +142,7 @@ func parseLogLevelOverrides(raw string) (map[string]zerolog.Level, error) {
 	return overrides, nil
 }
 
-func newLogOutput(out io.Writer, filePath string, rotation logFileOptions) (io.Writer, *lumberjack.Logger, error) {
+func newLogOutput(out io.Writer, filePath string, rotation LogFileOptions) (io.Writer, *lumberjack.Logger, error) {
 	filePath = strings.TrimSpace(filePath)
 	if filePath == "" {
 		return out, nil, nil

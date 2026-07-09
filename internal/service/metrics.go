@@ -1,4 +1,4 @@
-package main
+package service
 
 import (
 	"context"
@@ -9,13 +9,13 @@ import (
 	"time"
 
 	"dht-server/internal/config"
+	"dht-server/internal/dht"
 	"dht-server/internal/valuestore"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog/log"
-	"github.com/xssnick/tonutils-go/adnl/dht"
 )
 
 type serverMetrics struct {

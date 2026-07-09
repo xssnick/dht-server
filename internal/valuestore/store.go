@@ -9,15 +9,19 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	storage "github.com/cockroachdb/pebble"
-	"github.com/xssnick/tonutils-go/adnl/dht"
+	"dht-server/internal/dht"
+	storage "github.com/cockroachdb/pebble/v2"
 	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/tl"
 )
 
-const storeKeySize = 32
+const (
+	storeKeySize        = 32
+	closeAsyncFlushWait = 5 * time.Second
+)
 
 var valuePrefix = []byte("value:")
 var routingNodesKey = []byte("routing:nodes")
@@ -34,6 +38,8 @@ type Store struct {
 	dirtySeq     uint64
 	dirtyValues  map[storeKey]dirtyValue
 	writeOptions *storage.WriteOptions
+	dbDirty      atomic.Bool
+	asyncFlush   <-chan struct{}
 
 	db *storage.DB
 }
@@ -41,6 +47,8 @@ type Store struct {
 type storageLogger struct{}
 
 func (storageLogger) Infof(format string, args ...any) {}
+
+func (storageLogger) Errorf(format string, args ...any) {}
 
 func (storageLogger) Fatalf(format string, args ...any) {
 	panic(fmt.Sprintf(format, args...))
@@ -252,9 +260,34 @@ func (s *Store) DeleteExpired(now int64) error {
 
 func (s *Store) Close() error {
 	if s.db != nil {
-		if err := s.Flush(); err != nil {
+		if !s.flushMx.TryLock() {
+			return nil
+		}
+		defer s.flushMx.Unlock()
+
+		dirty := s.dirtySnapshot()
+		if len(dirty) > 0 {
+			if err := s.writeDirty(dirty); err != nil {
+				_ = s.db.Close()
+				return err
+			}
+			s.clearFlushedDirty(dirty)
+		}
+		s.dbDirty.Store(false)
+
+		if s.asyncFlush != nil {
+			timer := time.NewTimer(closeAsyncFlushWait)
+			select {
+			case <-s.asyncFlush:
+				s.asyncFlush = nil
+				timer.Stop()
+			case <-timer.C:
+				return nil
+			}
+		}
+		if err := s.db.Flush(); err != nil {
 			_ = s.db.Close()
-			return err
+			return fmt.Errorf("flush storage: %w", err)
 		}
 		if err := s.db.Close(); err != nil {
 			return fmt.Errorf("close storage: %w", err)
@@ -271,18 +304,56 @@ func (s *Store) Flush() error {
 	s.flushMx.Lock()
 	defer s.flushMx.Unlock()
 
+	return s.flushDirtyLocked()
+}
+
+func (s *Store) flushDirtyLocked() error {
 	dirty := s.dirtySnapshot()
+	hasWrites := s.dbDirty.Swap(false)
 	if len(dirty) > 0 {
 		if err := s.writeDirty(dirty); err != nil {
 			return err
 		}
 		s.clearFlushedDirty(dirty)
+		hasWrites = true
 	}
 
-	if err := s.db.Flush(); err != nil {
-		return fmt.Errorf("flush storage: %w", err)
+	if !hasWrites {
+		return nil
+	}
+	if err := s.startAsyncFlushLocked(); err != nil {
+		s.dbDirty.Store(true)
+		return err
 	}
 	return nil
+}
+
+func (s *Store) startAsyncFlushLocked() error {
+	if s.asyncFlushInProgressLocked() {
+		s.dbDirty.Store(true)
+		return nil
+	}
+
+	done, err := s.db.AsyncFlush()
+	if err != nil {
+		return fmt.Errorf("flush storage: %w", err)
+	}
+	s.asyncFlush = done
+	return nil
+}
+
+func (s *Store) asyncFlushInProgressLocked() bool {
+	if s.asyncFlush == nil {
+		return false
+	}
+
+	select {
+	case <-s.asyncFlush:
+		s.asyncFlush = nil
+		return false
+	default:
+		return true
+	}
 }
 
 func (s *Store) LoadRoutingNodes() ([]*dht.Node, error) {
@@ -318,6 +389,7 @@ func (s *Store) StoreRoutingNodes(nodes []*dht.Node) error {
 	if err = s.db.Set(routingNodesKey, data, s.writeOptions); err != nil {
 		return fmt.Errorf("write dht peers: %w", err)
 	}
+	s.dbDirty.Store(true)
 	return nil
 }
 

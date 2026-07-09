@@ -1,4 +1,4 @@
-package main
+package service
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 func TestRunStopsAfterCreatingConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 
-	err := run(runOptions{
+	err := Run(Options{
 		ConfigPath: path,
 		ExternalIPLookup: func(context.Context) (string, error) {
 			return "8.8.4.4", nil

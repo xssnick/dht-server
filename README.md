@@ -114,6 +114,15 @@ Example:
     "per_second": 5,
     "burst": 500
   },
+  "dht": {
+    "startup_fill_targets": 256,
+    "startup_fill_workers": 8,
+    "startup_crawl_queries": 64,
+    "fill_targets": 16,
+    "fill_workers": 4,
+    "fill_crawl_queries": 16,
+    "fill_interval": 10
+  },
   "metrics": {
     "enabled": false,
     "listen_addr": "",
@@ -133,6 +142,18 @@ Example:
 | `max_keys` | `3000000` | Maximum number of DHT values kept in memory and served. Old values are evicted when the limit is exceeded. |
 | `self_publish_ttl` | `3600` | TTL, in seconds, for the server's own DHT address record. |
 | `self_publish_interval` | `60` | Base interval, in seconds, for republishing the server's own address. The actual delay is jittered. |
+
+### `dht`
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `startup_fill_targets` | `256` | Number of distance-targeted `findNode` lookups used to fill routing buckets at startup. Higher values improve initial network connectivity and increase startup DHT traffic. |
+| `startup_fill_workers` | `8` | Startup routing-fill lookup concurrency. |
+| `startup_crawl_queries` | `64` | Maximum DHT node queries per startup target. This turns startup fill into a bounded crawl through discovered peers. |
+| `fill_targets` | `16` | Number of bucket-targeted lookups per periodic fill tick while the routing table is not fully covered. |
+| `fill_workers` | `4` | Periodic routing-fill lookup concurrency. |
+| `fill_crawl_queries` | `16` | Maximum DHT node queries per periodic target. |
+| `fill_interval` | `10` | Base periodic routing-fill interval in seconds. The actual delay is jittered. |
 
 ### `storage`
 

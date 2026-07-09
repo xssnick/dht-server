@@ -1,4 +1,4 @@
-package main
+package service
 
 import (
 	"bytes"
@@ -14,8 +14,8 @@ import (
 	"testing"
 
 	"dht-server/internal/config"
+	"dht-server/internal/dht"
 
-	"github.com/xssnick/tonutils-go/adnl/dht"
 	"github.com/xssnick/tonutils-go/liteclient"
 )
 
@@ -34,7 +34,7 @@ func TestPrintSignedNode(t *testing.T) {
 	writeTestGlobalConfig(t, globalConfigPath, &networkID)
 
 	var out bytes.Buffer
-	if err := printSignedNode(context.Background(), configPath, config.DefaultGlobalConfigURL, false, &out); err != nil {
+	if err := PrintSignedNode(context.Background(), configPath, config.DefaultGlobalConfigURL, false, &out); err != nil {
 		t.Fatal(err)
 	}
 
@@ -113,7 +113,7 @@ func TestPrintSignedNodeDefaultsNetworkID(t *testing.T) {
 	writeTestGlobalConfig(t, globalConfigPath, nil)
 
 	var out bytes.Buffer
-	if err := printSignedNode(context.Background(), configPath, config.DefaultGlobalConfigURL, false, &out); err != nil {
+	if err := PrintSignedNode(context.Background(), configPath, config.DefaultGlobalConfigURL, false, &out); err != nil {
 		t.Fatal(err)
 	}
 
