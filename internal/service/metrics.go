@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"dht-server/internal/config"
@@ -19,10 +22,14 @@ import (
 )
 
 type serverMetrics struct {
-	registry       *prometheus.Registry
-	localStores    *prometheus.CounterVec
-	incomingStores *prometheus.CounterVec
-	dhtQueries     *prometheus.CounterVec
+	registry                   *prometheus.Registry
+	localStores                *prometheus.CounterVec
+	incomingStores             *prometheus.CounterVec
+	dhtQueries                 *prometheus.CounterVec
+	storageFlushes             *prometheus.CounterVec
+	storageFlushDuration       prometheus.Histogram
+	selfPublishes              *prometheus.CounterVec
+	selfPublishStoredNodeCount prometheus.Histogram
 }
 
 func newServerMetrics(cfg config.MetricsConfig, valuesLen, activePeersLen func() int) (*serverMetrics, error) {
@@ -62,6 +69,28 @@ func newServerMetrics(cfg config.MetricsConfig, valuesLen, activePeersLen func()
 			Name:      "dht_queries_total",
 			Help:      "Total incoming DHT queries by method and result.",
 		}, []string{"method", "result"}),
+		storageFlushes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "storage_flush_total",
+			Help:      "Total value-store flushes by result.",
+		}, []string{"result"}),
+		storageFlushDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: namespace,
+			Name:      "storage_flush_duration_seconds",
+			Help:      "Value-store flush duration in seconds.",
+			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 15),
+		}),
+		selfPublishes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "self_publish_total",
+			Help:      "Total self-address publish attempts by result.",
+		}, []string{"result"}),
+		selfPublishStoredNodeCount: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: namespace,
+			Name:      "self_publish_stored_nodes",
+			Help:      "Number of DHT nodes that accepted each self-address publish attempt.",
+			Buckets:   []float64{0, 1, 2, 3, 5, 8, 13, 20},
+		}),
 	}
 
 	valueGauge := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
@@ -87,6 +116,10 @@ func newServerMetrics(cfg config.MetricsConfig, valuesLen, activePeersLen func()
 		m.localStores,
 		m.incomingStores,
 		m.dhtQueries,
+		m.storageFlushes,
+		m.storageFlushDuration,
+		m.selfPublishes,
+		m.selfPublishStoredNodeCount,
 	}
 	for _, collector := range metricCollectors {
 		if err := m.registry.Register(collector); err != nil {
@@ -117,6 +150,16 @@ func (m *serverMetrics) ObserveDHTQuery(method string, err error) {
 	m.dhtQueries.WithLabelValues(method, resultLabel(err)).Inc()
 }
 
+func (m *serverMetrics) ObserveStorageFlush(duration time.Duration, err error) {
+	m.storageFlushes.WithLabelValues(resultLabel(err)).Inc()
+	m.storageFlushDuration.Observe(duration.Seconds())
+}
+
+func (m *serverMetrics) ObserveSelfPublish(storedNodes int, err error) {
+	m.selfPublishes.WithLabelValues(resultLabel(err)).Inc()
+	m.selfPublishStoredNodeCount.Observe(float64(storedNodes))
+}
+
 func resultLabel(err error) string {
 	if err != nil {
 		return "error"
@@ -124,9 +167,23 @@ func resultLabel(err error) string {
 	return "success"
 }
 
-func startMetricsServer(ctx context.Context, addr string, registry *prometheus.Registry) error {
+type metricsHTTPServer struct {
+	server   *http.Server
+	listener net.Listener
+
+	serveDone chan struct{}
+	stopWatch chan struct{}
+	stopDone  chan struct{}
+	stopOnce  sync.Once
+	stopping  atomic.Bool
+
+	serveErr error
+	stopErr  error
+}
+
+func startMetricsServer(ctx context.Context, addr string, registry *prometheus.Registry) (*metricsHTTPServer, error) {
 	if strings.TrimSpace(addr) == "" || registry == nil {
-		return nil
+		return nil, nil
 	}
 
 	mux := http.NewServeMux()
@@ -134,34 +191,79 @@ func startMetricsServer(ctx context.Context, addr string, registry *prometheus.R
 
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	server := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+	handle := &metricsHTTPServer{
+		server: &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+		},
+		listener:  listener,
+		serveDone: make(chan struct{}),
+		stopWatch: make(chan struct{}),
+		stopDone:  make(chan struct{}),
 	}
-
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			log.Warn().Err(err).Str("metrics_addr", listener.Addr().String()).Msg("failed to stop metrics server")
-		}
-	}()
 
 	go func() {
 		log.Info().
 			Str("metrics_addr", listener.Addr().String()).
 			Str("metrics_url", "http://"+listener.Addr().String()+"/metrics").
 			Msg("started prometheus metrics server")
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			log.Error().Err(err).Str("metrics_addr", listener.Addr().String()).Msg("metrics server stopped")
+		handle.serveErr = handle.server.Serve(listener)
+		if errors.Is(handle.serveErr, http.ErrServerClosed) ||
+			handle.stopping.Load() && errors.Is(handle.serveErr, net.ErrClosed) {
+			handle.serveErr = nil
+		}
+		close(handle.serveDone)
+	}()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			if err := handle.Stop(); err != nil {
+				log.Warn().Err(err).Str("metrics_addr", listener.Addr().String()).Msg("failed to stop metrics server")
+			}
+		case <-handle.serveDone:
+		case <-handle.stopWatch:
 		}
 	}()
 
-	return nil
+	return handle, nil
+}
+
+func (s *metricsHTTPServer) Done() <-chan struct{} {
+	return s.serveDone
+}
+
+func (s *metricsHTTPServer) Stop() error {
+	if s == nil {
+		return nil
+	}
+
+	s.stopOnce.Do(func() {
+		s.stopping.Store(true)
+		close(s.stopWatch)
+
+		listenerErr := s.listener.Close()
+		if errors.Is(listenerErr, net.ErrClosed) {
+			listenerErr = nil
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		shutdownErr := s.server.Shutdown(shutdownCtx)
+		cancel()
+
+		var closeErr error
+		if shutdownErr != nil {
+			closeErr = s.server.Close()
+		}
+		<-s.serveDone
+		s.stopErr = errors.Join(listenerErr, shutdownErr, closeErr, s.serveErr)
+		close(s.stopDone)
+	})
+
+	<-s.stopDone
+	return s.stopErr
 }
 
 type observedStore struct {
@@ -188,6 +290,14 @@ func (s *observedStore) Put(keyID []byte, value *dht.Value) error {
 	return err
 }
 
+func (s *observedStore) Update(keyID []byte, update func(*dht.Value) (*dht.Value, bool, error)) (bool, error) {
+	changed, err := s.base.Update(keyID, update)
+	if s.metrics != nil && (changed || err != nil) {
+		s.metrics.ObserveLocalStore(err)
+	}
+	return changed, err
+}
+
 func (s *observedStore) Delete(keyID []byte) error {
 	return s.base.Delete(keyID)
 }
@@ -200,6 +310,14 @@ func (s *observedStore) Keys() ([][]byte, error) {
 	return s.base.Keys()
 }
 
+func (s *observedStore) PageKeys(after []byte, limit int) ([][]byte, bool, error) {
+	return s.base.PageKeys(after, limit)
+}
+
+func (s *observedStore) NewKeyIterator() dht.ValueStoreKeyIterator {
+	return s.base.NewKeyIterator()
+}
+
 func (s *observedStore) DeleteExpired(now int64) error {
 	return s.base.DeleteExpired(now)
 }
@@ -209,7 +327,14 @@ func (s *observedStore) Close() error {
 }
 
 func (s *observedStore) Flush() error {
-	return s.base.Flush()
+	if s.metrics == nil {
+		return s.base.Flush()
+	}
+
+	startedAt := time.Now()
+	err := s.base.Flush()
+	s.metrics.ObserveStorageFlush(time.Since(startedAt), err)
+	return err
 }
 
 func (s *observedStore) LoadRoutingNodes() ([]*dht.Node, error) {

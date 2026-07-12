@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	rand "math/rand/v2"
@@ -36,7 +37,7 @@ type Options struct {
 	ConsoleOutput       io.Writer
 }
 
-func Run(opts Options) error {
+func Run(opts Options) (resultErr error) {
 	startedAt := time.Now()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -69,15 +70,13 @@ func Run(opts Options) error {
 
 	addr, err := makePublicAddress(cfg.PublicAddr)
 	if err != nil {
-		_ = gw.Close()
-		return err
+		return errors.Join(err, cleanupError("close adnl gateway", gw.Close()))
 	}
 	gw.SetAddressList([]address.Address{addr})
 
 	baseStore, err := valuestore.Open(cfg.Storage.Path, cfg.MaxKeys, cfg.Storage.IsEnabled())
 	if err != nil {
-		_ = gw.Close()
-		return err
+		return errors.Join(err, cleanupError("close adnl gateway", gw.Close()))
 	}
 
 	var activePeersLen func() int
@@ -88,41 +87,50 @@ func Run(opts Options) error {
 		return activePeersLen()
 	})
 	if err != nil {
-		_ = baseStore.Close()
-		_ = gw.Close()
-		return err
+		return errors.Join(
+			err,
+			cleanupError("close value store", baseStore.Close()),
+			cleanupError("close adnl gateway", gw.Close()),
+		)
 	}
 	store := newObservedStore(baseStore, metrics)
 
 	storedRoutingNodes, err := loadStoredRoutingNodes(baseStore, cfg.Storage.IsEnabled())
 	if err != nil {
-		_ = store.Close()
-		_ = gw.Close()
-		return err
+		return errors.Join(
+			err,
+			cleanupError("close value store", store.Close()),
+			cleanupError("close adnl gateway", gw.Close()),
+		)
 	}
 
 	server, err := createDHTServer(ctx, gw, key, cfg, opts.GlobalConfigURL, opts.ReplaceGlobalConfig, storedRoutingNodes, store)
 	if err != nil {
-		_ = store.Close()
-		_ = gw.Close()
-		return err
+		return errors.Join(
+			err,
+			cleanupError("close value store", store.Close()),
+			cleanupError("close adnl gateway", gw.Close()),
+		)
 	}
 
 	activePeersLen = server.ActiveNodesCount
+	var metricsHTTP *metricsHTTPServer
 	if metrics != nil {
 		server.SetQueryHook(metrics.ObserveDHTQuery)
-		if err = startMetricsServer(ctx, cfg.Metrics.ListenAddr, metrics.Registry()); err != nil {
-			_ = server.Close()
-			return fmt.Errorf("start metrics server: %w", err)
+		metricsHTTP, err = startMetricsServer(ctx, cfg.Metrics.ListenAddr, metrics.Registry())
+		if err != nil {
+			serverErr := server.Close()
+			return errors.Join(
+				fmt.Errorf("start metrics server: %w", err),
+				cleanupError("stop dht server", serverErr),
+				cleanupError("close value store", store.Close()),
+			)
 		}
 	}
 
 	storeLimiter := newStoreRateLimiter(cfg.StoreRateLimit)
 	if hook := storeAdmissionHook(storeLimiter, metrics); hook != nil {
 		server.SetQueryAdmissionHook(hook)
-	}
-	if hook := storeHook(metrics); hook != nil {
-		server.SetStoreHook(hook)
 	}
 	if storeLimiter != nil {
 		defer storeLimiter.Close()
@@ -131,14 +139,36 @@ func Run(opts Options) error {
 			Int64("burst", cfg.StoreRateLimit.Burst).
 			Msg("store rate limiter enabled")
 	}
-	defer server.Close()
+	defer func() {
+		if err := server.Close(); err != nil {
+			resultErr = errors.Join(resultErr, cleanupError("stop dht server", err))
+		}
+		// Store close is idempotent. Calling it explicitly also propagates the
+		// completed close result if the server initiated shutdown first.
+		if err := store.Close(); err != nil {
+			resultErr = errors.Join(resultErr, cleanupError("close value store", err))
+		}
+	}()
+	metricsStopped := false
+	defer func() {
+		if metricsHTTP == nil || metricsStopped {
+			return
+		}
+		if err := metricsHTTP.Stop(); err != nil {
+			resultErr = errors.Join(resultErr, cleanupError("stop metrics server", err))
+		}
+	}()
 	stopStorageMaintenance := startStorageMaintenance(ctx, store, cfg.Storage.FlushInterval.Duration, func() error {
 		if !cfg.Storage.IsEnabled() {
 			return nil
 		}
 		return store.StoreRoutingNodes(server.RoutingNodes())
 	})
-	defer stopStorageMaintenance()
+	defer func() {
+		if err := stopStorageMaintenance(); err != nil {
+			resultErr = errors.Join(resultErr, cleanupError("stop storage maintenance", err))
+		}
+	}()
 	if opts.ConsoleInput != nil && opts.ConsoleOutput != nil {
 		go runConsole(ctx, opts.ConsoleInput, opts.ConsoleOutput, func() consoleStatus {
 			routing := server.RoutingTableStats()
@@ -172,12 +202,30 @@ func Run(opts Options) error {
 		Msg("dht server started")
 	log.Info().Hex("public_key", pub).Msg("dht public key")
 
-	startDHTRoutingFill(ctx, server, gw.GetID(), cfg.DHT)
-	go publishSelfLoop(ctx, server, gw.GetAddressList(), key, cfg.SelfPublishTTL.Duration, cfg.SelfPublishInterval.Duration)
+	routingFillDone := startDHTRoutingFill(ctx, server, gw.GetID(), cfg.DHT)
+	selfPublishDone := startSelfPublishLoop(ctx, server, gw.GetAddressList(), key, cfg.SelfPublishTTL.Duration, cfg.SelfPublishInterval.Duration, metrics)
 
-	<-ctx.Done()
+	if metricsHTTP == nil {
+		<-ctx.Done()
+	} else {
+		select {
+		case <-ctx.Done():
+		case <-metricsHTTP.Done():
+			// A metrics listener failure is fatal: cancel the sibling loops and
+			// return the Serve error after all goroutines have been joined.
+			stop()
+		}
+	}
+	<-routingFillDone
+	<-selfPublishDone
+	if metricsHTTP != nil {
+		metricsStopped = true
+		if err = metricsHTTP.Stop(); err != nil {
+			resultErr = errors.Join(resultErr, cleanupError("stop metrics server", err))
+		}
+	}
 	log.Info().Msg("stopping dht server")
-	return nil
+	return
 }
 
 func createDHTServer(ctx context.Context, gw *adnl.Gateway, key ed25519.PrivateKey, cfg *config.Config, globalConfigURL string, replaceGlobalConfig bool, storedRoutingNodes []*dht.Node, store dht.ValueStore) (*dht.Server, error) {
@@ -251,12 +299,28 @@ func makePublicAddress(publicAddr string) (address.Address, error) {
 	return addr, nil
 }
 
-func publishSelfLoop(ctx context.Context, server *dht.Server, list address.List, key ed25519.PrivateKey, ttl, interval time.Duration) {
+type selfPublishServer interface {
+	StoreAddress(context.Context, address.List, time.Duration, ed25519.PrivateKey) (int, []byte, error)
+}
+
+func startSelfPublishLoop(ctx context.Context, server selfPublishServer, list address.List, key ed25519.PrivateKey, ttl, interval time.Duration, metrics *serverMetrics) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		publishSelfLoop(ctx, server, list, key, ttl, interval, metrics)
+	}()
+	return done
+}
+
+func publishSelfLoop(ctx context.Context, server selfPublishServer, list address.List, key ed25519.PrivateKey, ttl, interval time.Duration, metrics *serverMetrics) {
 	publish := func() {
 		ctxPublish, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 
 		stored, id, err := server.StoreAddress(ctxPublish, list, ttl, key)
+		if metrics != nil {
+			metrics.ObserveSelfPublish(stored, err)
+		}
 		if err != nil {
 			log.Error().Err(err).Msg("self address publish failed")
 			return
@@ -290,9 +354,10 @@ type storageFlusher interface {
 	Flush() error
 }
 
-func startStorageMaintenance(ctx context.Context, store storageFlusher, interval time.Duration, saveRoutingNodes func() error) func() {
+func startStorageMaintenance(ctx context.Context, store storageFlusher, interval time.Duration, saveRoutingNodes func() error) func() error {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	var shutdownErr error
 
 	go func() {
 		defer close(done)
@@ -300,56 +365,45 @@ func startStorageMaintenance(ctx context.Context, store storageFlusher, interval
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
-		var flushDone <-chan struct{}
+		run := func(logErrors bool) error {
+			var result error
+			if saveRoutingNodes != nil {
+				if err := saveRoutingNodes(); err != nil {
+					if logErrors {
+						log.Error().Err(err).Msg("dht peers save failed")
+					}
+					result = errors.Join(result, fmt.Errorf("save dht peers: %w", err))
+				}
+			}
+			if err := store.Flush(); err != nil {
+				if logErrors {
+					log.Error().Err(err).Msg("storage flush failed")
+				}
+				result = errors.Join(result, fmt.Errorf("flush storage: %w", err))
+			}
+			return result
+		}
+
 		for {
+			if ctx.Err() != nil {
+				shutdownErr = run(false)
+				return
+			}
+
 			select {
 			case <-ctx.Done():
-				if saveRoutingNodes != nil {
-					if err := saveRoutingNodes(); err != nil {
-						log.Error().Err(err).Msg("dht peers save failed")
-					}
-				}
-				if flushDone != nil {
-					select {
-					case <-flushDone:
-					default:
-						log.Warn().Msg("storage flush still running during shutdown")
-					}
-				}
+				shutdownErr = run(false)
 				return
 			case <-ticker.C:
-				if saveRoutingNodes != nil {
-					if err := saveRoutingNodes(); err != nil {
-						log.Error().Err(err).Msg("dht peers save failed")
-					}
-				}
-				if flushDone != nil {
-					select {
-					case <-flushDone:
-						flushDone = nil
-					default:
-						log.Warn().Msg("storage flush skipped because previous flush is still running")
-						continue
-					}
-				}
-
-				flushCh := make(chan struct{})
-				flushDone = flushCh
-				go func() {
-					defer close(flushCh)
-
-					err := store.Flush()
-					if err != nil {
-						log.Error().Err(err).Msg("storage flush failed")
-					}
-				}()
+				_ = run(true)
 			}
 		}
 	}()
 
-	return func() {
+	return func() error {
 		cancel()
 		<-done
+		return shutdownErr
 	}
 }
 
@@ -363,4 +417,11 @@ func displayConfigPath(path string) string {
 		return path
 	}
 	return abs
+}
+
+func cleanupError(action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", action, err)
 }

@@ -82,8 +82,18 @@ func SetupLogger(opts LogOptions) (*lumberjack.Logger, error) {
 	log.Logger = base.With().Str("component", "server").Logger()
 
 	dhtLog := base.With().Str("component", "dht").Logger()
-	dht.Logger = func(v ...any) {
-		dhtLog.Debug().Msg(dhtLogMessage(v...))
+	dhtLevel := level
+	if override, ok := overrides["dht"]; ok {
+		dhtLevel = override
+	}
+	if dhtLevel <= zerolog.DebugLevel {
+		dht.Logger = func(v ...any) {
+			dhtLog.Debug().Msg(dhtLogMessage(v...))
+		}
+	} else {
+		// DHT call sites guard logging with Logger != nil. Keep it nil when
+		// debug is disabled so hot paths do not build variadic arguments.
+		dht.Logger = nil
 	}
 	return logFile, nil
 }

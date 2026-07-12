@@ -41,6 +41,7 @@ func (p *limiterTestPeer) SetAddresses(addresses address.List) {}
 func (p *limiterTestPeer) RemoteAddr() string                  { return p.remoteAddr }
 func (p *limiterTestPeer) GetID() []byte                       { return nil }
 func (p *limiterTestPeer) GetPubKey() ed25519.PublicKey        { return nil }
+func (p *limiterTestPeer) Stats() adnl.PeerStats               { return adnl.PeerStats{} }
 func (p *limiterTestPeer) Reinit()                             {}
 func (p *limiterTestPeer) Close()                              {}
 
@@ -98,6 +99,30 @@ func TestStoreAdmissionHookLimitsOnlyStore(t *testing.T) {
 	}
 	if err := hook(peer, "store"); !errors.Is(err, errStoreRateLimited) {
 		t.Fatalf("second store error = %v, want %v", err, errStoreRateLimited)
+	}
+}
+
+func TestStoreAdmissionHookObservesWithoutLimiter(t *testing.T) {
+	metrics, err := newServerMetrics(config.MetricsConfig{
+		Enabled:   true,
+		Namespace: "test_dht",
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook := storeAdmissionHook(nil, metrics)
+	if hook == nil {
+		t.Fatal("metrics-only admission hook is nil")
+	}
+	peer := &limiterTestPeer{remoteAddr: "1.2.3.4:1000"}
+	if err = hook(peer, "findValue"); err != nil {
+		t.Fatal(err)
+	}
+	if err = hook(peer, "store"); err != nil {
+		t.Fatal(err)
+	}
+	if got := gatheredCounterValue(t, metrics, "test_dht_incoming_store_total", "result", "accepted"); got != 1 {
+		t.Fatalf("accepted stores = %v, want 1", got)
 	}
 }
 

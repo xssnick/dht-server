@@ -30,7 +30,7 @@ func newStoreRateLimiter(cfg config.RateLimit) *storeRateLimiter {
 }
 
 func storeAdmissionHook(limiter *storeRateLimiter, metrics *serverMetrics) dht.QueryAdmissionHook {
-	if limiter == nil {
+	if limiter == nil && metrics == nil {
 		return nil
 	}
 
@@ -39,27 +39,21 @@ func storeAdmissionHook(limiter *storeRateLimiter, metrics *serverMetrics) dht.Q
 			return nil
 		}
 
-		if err := limiter.AllowRemoteAddr(peer.RemoteAddr()); err != nil {
-			if metrics != nil {
-				result := "rejected"
-				if errors.Is(err, errStoreRateLimited) {
-					result = "rate_limited"
+		if limiter != nil {
+			if err := limiter.AllowRemoteAddr(peer.RemoteAddr()); err != nil {
+				if metrics != nil {
+					result := "rejected"
+					if errors.Is(err, errStoreRateLimited) {
+						result = "rate_limited"
+					}
+					metrics.ObserveIncomingStore(result)
 				}
-				metrics.ObserveIncomingStore(result)
+				return err
 			}
-			return err
 		}
-		return nil
-	}
-}
-
-func storeHook(metrics *serverMetrics) dht.StoreHook {
-	if metrics == nil {
-		return nil
-	}
-
-	return func(peer adnl.Peer, keyID []byte, value *dht.Value) error {
-		metrics.ObserveIncomingStore("accepted")
+		if metrics != nil {
+			metrics.ObserveIncomingStore("accepted")
+		}
 		return nil
 	}
 }

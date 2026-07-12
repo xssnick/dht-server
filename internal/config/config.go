@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -15,6 +16,11 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"dht-server/internal/dht"
+
+	"github.com/xssnick/tonutils-go/adnl/address"
+	"github.com/xssnick/tonutils-go/liteclient"
 )
 
 const (
@@ -41,6 +47,21 @@ const (
 	globalConfigHTTPTimeout = 30 * time.Second
 	externalIPHTTPTimeout   = 5 * time.Second
 	ipAPILookupURL          = "http://ip-api.com/json/?fields=status,message,query"
+
+	maxGlobalConfigSize       = 4 << 20
+	maxSelfPublishTTL         = 3660 * time.Second
+	selfPublishSafetyMargin   = 15 * time.Second
+	maxDHTFillTargets         = 4096
+	maxDHTFillWorkers         = 256
+	maxDHTCrawlQueries        = 4096
+	maxDHTStartupTotalQueries = 1 << 20
+	maxDHTFillTotalQueries    = 1 << 16
+	maxDHTProtocolK           = 10
+	maxDHTProtocolA           = 10
+	unknownDHTNetworkID       = int32(-1)
+
+	maxDurationSeconds int64 = (1<<63 - 1) / int64(time.Second)
+	minDurationSeconds int64 = (-1 << 63) / int64(time.Second)
 )
 
 type Config struct {
@@ -116,6 +137,9 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &seconds); err != nil {
 		return err
 	}
+	if seconds < minDurationSeconds || seconds > maxDurationSeconds {
+		return fmt.Errorf("duration seconds %d overflow time.Duration", seconds)
+	}
 	d.Duration = time.Duration(seconds) * time.Second
 	return nil
 }
@@ -142,14 +166,48 @@ func LoadOrCreate(ctx context.Context, path string, externalIPLookup func(contex
 	}
 
 	var cfg Config
-	if err = json.Unmarshal(data, &cfg); err != nil {
+	maxKeysSet, err := decodeConfig(data, &cfg)
+	if err != nil {
 		return LoadOrCreateResult{}, fmt.Errorf("parse config: %w", err)
+	}
+	if maxKeysSet && cfg.MaxKeys == 0 {
+		return LoadOrCreateResult{}, fmt.Errorf("max_keys must be > 0")
 	}
 	cfg.ApplyDefaults()
 	if err = cfg.Validate(); err != nil {
 		return LoadOrCreateResult{}, err
 	}
 	return LoadOrCreateResult{Config: &cfg}, nil
+}
+
+func decodeConfig(data []byte, cfg *Config) (maxKeysSet bool, err error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err = decoder.Decode(cfg); err != nil {
+		return false, err
+	}
+	if err = ensureJSONEOF(decoder); err != nil {
+		return false, err
+	}
+
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(data, &fields); err != nil {
+		return false, err
+	}
+	_, maxKeysSet = fields["max_keys"]
+	return maxKeysSet, nil
+}
+
+func ensureJSONEOF(decoder *json.Decoder) error {
+	var extra json.RawMessage
+	err := decoder.Decode(&extra)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return fmt.Errorf("multiple JSON values")
+	}
+	return err
 }
 
 func Default() (*Config, error) {
@@ -222,16 +280,68 @@ func Write(path string, cfg *Config) error {
 	}
 	data = append(data, '\n')
 
-	dir := filepath.Dir(path)
-	if dir != "." {
-		if err = os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create config dir: %w", err)
-		}
-	}
-	if err = os.WriteFile(path, data, 0o600); err != nil {
+	if err = writeFileAtomic(path, data, 0o600); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 	return nil
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) (resultErr error) {
+	dir := filepath.Dir(path)
+	if dir == "" {
+		dir = "."
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create parent directory: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	tmpClosed := false
+	defer func() {
+		if !tmpClosed {
+			if err := tmp.Close(); err != nil && resultErr == nil {
+				resultErr = fmt.Errorf("close temporary file: %w", err)
+			}
+		}
+		_ = os.Remove(tmpPath)
+	}()
+
+	if err = tmp.Chmod(mode); err != nil {
+		return fmt.Errorf("chmod temporary file: %w", err)
+	}
+	if _, err = io.Copy(tmp, bytes.NewReader(data)); err != nil {
+		return fmt.Errorf("write temporary file: %w", err)
+	}
+	if err = tmp.Sync(); err != nil {
+		return fmt.Errorf("sync temporary file: %w", err)
+	}
+	if err = tmp.Close(); err != nil {
+		tmpClosed = true
+		return fmt.Errorf("close temporary file: %w", err)
+	}
+	tmpClosed = true
+	if err = os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("replace destination: %w", err)
+	}
+	if err = syncDirectory(dir); err != nil {
+		return fmt.Errorf("sync parent directory: %w", err)
+	}
+	return nil
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = dir.Close()
+	}()
+	return dir.Sync()
 }
 
 func (c *Config) ApplyDefaults() {
@@ -308,14 +418,21 @@ func (c *Config) Validate() error {
 	if len(seed) != ed25519.SeedSize {
 		return fmt.Errorf("bad private_key_seed length %d", len(seed))
 	}
-	if c.MaxKeys < 0 {
-		return fmt.Errorf("max_keys must be >= 0")
+	if c.MaxKeys <= 0 {
+		return fmt.Errorf("max_keys must be > 0")
 	}
 	if c.SelfPublishTTL.Duration <= 0 {
 		return fmt.Errorf("self_publish_ttl must be > 0")
 	}
+	if c.SelfPublishTTL.Duration > maxSelfPublishTTL {
+		return fmt.Errorf("self_publish_ttl must be <= %s", maxSelfPublishTTL)
+	}
 	if c.SelfPublishInterval.Duration <= 0 {
 		return fmt.Errorf("self_publish_interval must be > 0")
+	}
+	if c.SelfPublishTTL.Duration < selfPublishSafetyMargin ||
+		c.SelfPublishInterval.Duration > (c.SelfPublishTTL.Duration-selfPublishSafetyMargin)/2 {
+		return fmt.Errorf("self_publish_ttl must cover twice self_publish_interval plus %s", selfPublishSafetyMargin)
 	}
 	if c.Storage.FlushInterval.Duration <= 0 {
 		return fmt.Errorf("storage.flush_interval must be > 0")
@@ -337,26 +454,52 @@ func (c *Config) Validate() error {
 	if !validMetricsNamespace(c.Metrics.Namespace) {
 		return fmt.Errorf("metrics.namespace must match [A-Za-z_][A-Za-z0-9_]*")
 	}
-	if c.DHT.StartupFillTargets <= 0 {
-		return fmt.Errorf("dht.startup_fill_targets must be > 0")
+	if err = validateDHTFill(
+		"dht.startup_fill_targets", c.DHT.StartupFillTargets,
+		"dht.startup_fill_workers", c.DHT.StartupFillWorkers,
+		"dht.startup_crawl_queries", c.DHT.StartupCrawlQueries,
+		maxDHTStartupTotalQueries,
+	); err != nil {
+		return err
 	}
-	if c.DHT.StartupFillWorkers <= 0 {
-		return fmt.Errorf("dht.startup_fill_workers must be > 0")
-	}
-	if c.DHT.StartupCrawlQueries <= 0 {
-		return fmt.Errorf("dht.startup_crawl_queries must be > 0")
-	}
-	if c.DHT.FillTargets <= 0 {
-		return fmt.Errorf("dht.fill_targets must be > 0")
-	}
-	if c.DHT.FillWorkers <= 0 {
-		return fmt.Errorf("dht.fill_workers must be > 0")
-	}
-	if c.DHT.FillCrawlQueries <= 0 {
-		return fmt.Errorf("dht.fill_crawl_queries must be > 0")
+	if err = validateDHTFill(
+		"dht.fill_targets", c.DHT.FillTargets,
+		"dht.fill_workers", c.DHT.FillWorkers,
+		"dht.fill_crawl_queries", c.DHT.FillCrawlQueries,
+		maxDHTFillTotalQueries,
+	); err != nil {
+		return err
 	}
 	if c.DHT.FillInterval.Duration <= 0 {
 		return fmt.Errorf("dht.fill_interval must be > 0")
+	}
+	return nil
+}
+
+func validateDHTFill(targetsField string, targets int, workersField string, workers int, crawlField string, crawl int, maxTotalQueries int) error {
+	if targets <= 0 {
+		return fmt.Errorf("%s must be > 0", targetsField)
+	}
+	if targets > maxDHTFillTargets {
+		return fmt.Errorf("%s must be <= %d", targetsField, maxDHTFillTargets)
+	}
+	if workers <= 0 {
+		return fmt.Errorf("%s must be > 0", workersField)
+	}
+	if workers > maxDHTFillWorkers {
+		return fmt.Errorf("%s must be <= %d", workersField, maxDHTFillWorkers)
+	}
+	if workers > targets {
+		return fmt.Errorf("%s must be <= %s", workersField, targetsField)
+	}
+	if crawl <= 0 {
+		return fmt.Errorf("%s must be > 0", crawlField)
+	}
+	if crawl > maxDHTCrawlQueries {
+		return fmt.Errorf("%s must be <= %d", crawlField, maxDHTCrawlQueries)
+	}
+	if targets > maxTotalQueries/crawl {
+		return fmt.Errorf("%s * %s must be <= %d", targetsField, crawlField, maxTotalQueries)
 	}
 	return nil
 }
@@ -377,6 +520,11 @@ type EnsureGlobalConfigResult struct {
 }
 
 func EnsureGlobalConfig(ctx context.Context, path string, url string, replace bool) (EnsureGlobalConfigResult, error) {
+	client := http.Client{Timeout: globalConfigHTTPTimeout}
+	return ensureGlobalConfigWithClient(ctx, &client, path, url, replace)
+}
+
+func ensureGlobalConfigWithClient(ctx context.Context, client *http.Client, path string, url string, replace bool) (EnsureGlobalConfigResult, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		path = DefaultGlobalConfigPath
@@ -394,8 +542,10 @@ func EnsureGlobalConfig(ctx context.Context, path string, url string, replace bo
 		}
 	}
 
-	client := http.Client{Timeout: globalConfigHTTPTimeout}
-	if err := downloadFileWithClient(ctx, &client, path, url); err != nil {
+	if client == nil {
+		return EnsureGlobalConfigResult{}, fmt.Errorf("http client is required")
+	}
+	if err := downloadFileWithClient(ctx, client, path, url); err != nil {
 		return EnsureGlobalConfigResult{}, err
 	}
 	return EnsureGlobalConfigResult{Downloaded: true}, nil
@@ -418,6 +568,9 @@ func downloadFileWithClient(ctx context.Context, client *http.Client, path strin
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s returned %s", url, resp.Status)
 	}
+	if resp.ContentLength > maxGlobalConfigSize {
+		return fmt.Errorf("global config exceeds %d bytes", maxGlobalConfigSize)
+	}
 
 	if dir := filepath.Dir(path); dir != "." && dir != "" {
 		if err = os.MkdirAll(dir, 0o755); err != nil {
@@ -430,24 +583,135 @@ func downloadFileWithClient(ctx context.Context, client *http.Client, path strin
 		return fmt.Errorf("create temp global config: %w", err)
 	}
 	tmpPath := tmp.Name()
+	tmpClosed := false
 	defer func() {
+		if !tmpClosed {
+			_ = tmp.Close()
+		}
 		_ = os.Remove(tmpPath)
 	}()
 
-	if _, err = io.Copy(tmp, resp.Body); err != nil {
-		_ = tmp.Close()
+	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxGlobalConfigSize+1))
+	if err != nil {
 		return fmt.Errorf("write temp global config: %w", err)
 	}
-	if err = tmp.Close(); err != nil {
-		return fmt.Errorf("close temp global config: %w", err)
+	if written > maxGlobalConfigSize {
+		return fmt.Errorf("global config exceeds %d bytes", maxGlobalConfigSize)
 	}
-	if err = os.Chmod(tmpPath, 0o644); err != nil {
+	if _, err = tmp.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind temp global config: %w", err)
+	}
+	if err = validateGlobalConfig(tmp); err != nil {
+		return fmt.Errorf("validate downloaded global config: %w", err)
+	}
+	if err = tmp.Chmod(0o644); err != nil {
 		return fmt.Errorf("chmod temp global config: %w", err)
 	}
+	if err = tmp.Sync(); err != nil {
+		return fmt.Errorf("sync temp global config: %w", err)
+	}
+	if err = tmp.Close(); err != nil {
+		tmpClosed = true
+		return fmt.Errorf("close temp global config: %w", err)
+	}
+	tmpClosed = true
 	if err = os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("replace global config %s: %w", path, err)
 	}
+	if err = syncDirectory(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("sync global config directory: %w", err)
+	}
 	return nil
+}
+
+func validateGlobalConfig(r io.Reader) error {
+	var cfg liteclient.GlobalConfig
+	decoder := json.NewDecoder(r)
+	if err := decoder.Decode(&cfg); err != nil {
+		return err
+	}
+	if err := ensureJSONEOF(decoder); err != nil {
+		return err
+	}
+	if cfg.Type != "config.global" {
+		return fmt.Errorf("@type must be config.global")
+	}
+	if cfg.DHT.Type != "dht.config.global" {
+		return fmt.Errorf("dht.@type must be dht.config.global")
+	}
+	if cfg.DHT.K < 0 || cfg.DHT.K > maxDHTProtocolK {
+		return fmt.Errorf("dht.k must be 0..%d", maxDHTProtocolK)
+	}
+	if cfg.DHT.A < 0 || cfg.DHT.A > maxDHTProtocolA {
+		return fmt.Errorf("dht.a must be 0..%d", maxDHTProtocolA)
+	}
+	networkID := unknownDHTNetworkID
+	if cfg.DHT.NetworkID != nil {
+		networkID = *cfg.DHT.NetworkID
+	}
+	if cfg.DHT.StaticNodes.Type != "dht.nodes" {
+		return fmt.Errorf("dht.static_nodes.@type must be dht.nodes")
+	}
+	if len(cfg.DHT.StaticNodes.Nodes) == 0 {
+		return fmt.Errorf("dht.static_nodes.nodes must contain at least one node")
+	}
+
+	var lastErr error
+	for i := range cfg.DHT.StaticNodes.Nodes {
+		if err := validateBootstrapNode(&cfg, i, networkID); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no nodes")
+	}
+	return fmt.Errorf("dht.static_nodes has no usable bootstrap node: %w", lastErr)
+}
+
+func validateBootstrapNode(cfg *liteclient.GlobalConfig, index int, networkID int32) error {
+	raw := cfg.DHT.StaticNodes.Nodes[index]
+	if raw.Type != "dht.node" {
+		return fmt.Errorf("node %d: @type must be dht.node", index)
+	}
+	if raw.ID.Type != "pub.ed25519" {
+		return fmt.Errorf("node %d: id.@type must be pub.ed25519", index)
+	}
+	if raw.AddrList.Type != "adnl.addressList" {
+		return fmt.Errorf("node %d: addr_list.@type must be adnl.addressList", index)
+	}
+
+	one := &liteclient.GlobalConfig{
+		DHT: liteclient.DHTConfig{
+			NetworkID: cfg.DHT.NetworkID,
+			StaticNodes: liteclient.DHTNodes{
+				Nodes: []liteclient.DHTNode{raw},
+			},
+		},
+	}
+	nodes, err := dht.BootstrapNodesFromConfig(one)
+	if err != nil {
+		return fmt.Errorf("node %d: convert: %w", index, err)
+	}
+	if len(nodes) != 1 || nodes[0] == nil {
+		return fmt.Errorf("node %d: invalid public key or signature encoding", index)
+	}
+	node := nodes[0]
+	if err = node.CheckSignatureWithNetworkID(networkID); err != nil {
+		return fmt.Errorf("node %d: %w", index, err)
+	}
+
+	for _, addr := range node.AddrList.Addresses {
+		ip := address.IPValue(addr)
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+			continue
+		}
+		if _, err = address.DialString(addr); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("node %d: no dialable unicast address", index)
 }
 
 type ipAPIResponse struct {

@@ -1,13 +1,24 @@
 package config
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"dht-server/internal/dht"
+
+	"github.com/xssnick/tonutils-go/adnl/address"
+	"github.com/xssnick/tonutils-go/adnl/keys"
 )
 
 func TestLoadOrCreateCreatesDefaultConfig(t *testing.T) {
@@ -167,6 +178,186 @@ func TestLoadOrCreateLoadsExistingConfig(t *testing.T) {
 	}
 }
 
+func TestWriteAtomicallyReplacesConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "config.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("old config"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Write(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("config mode = %o, want 600", got)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"listen_addr"`) {
+		t.Fatalf("config was not replaced atomically: %s", data)
+	}
+	tmpFiles, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".config-*.tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tmpFiles) != 0 {
+		t.Fatalf("temporary config files remain: %v", tmpFiles)
+	}
+}
+
+func TestLoadOrCreateRejectsUnknownFields(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{
+			name: "top level",
+			mutate: func(document map[string]any) {
+				document["max_keyz"] = 1
+			},
+		},
+		{
+			name: "nested",
+			mutate: func(document map[string]any) {
+				document["storage"].(map[string]any)["sync_writes"] = true
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			document := defaultConfigDocument(t)
+			tt.mutate(document)
+			writeJSONDocument(t, path, document)
+
+			if _, err := LoadOrCreate(context.Background(), path, nil); err == nil || !strings.Contains(err.Error(), "unknown field") {
+				t.Fatalf("LoadOrCreate() error = %v, want unknown field error", err)
+			}
+		})
+	}
+}
+
+func TestLoadOrCreateDistinguishesMissingAndZeroMaxKeys(t *testing.T) {
+	t.Run("explicit zero is rejected", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.json")
+		document := defaultConfigDocument(t)
+		document["max_keys"] = 0
+		writeJSONDocument(t, path, document)
+
+		if _, err := LoadOrCreate(context.Background(), path, nil); err == nil || !strings.Contains(err.Error(), "max_keys must be > 0") {
+			t.Fatalf("LoadOrCreate() error = %v, want max_keys validation error", err)
+		}
+	})
+
+	t.Run("missing uses default", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.json")
+		document := defaultConfigDocument(t)
+		delete(document, "max_keys")
+		writeJSONDocument(t, path, document)
+
+		result, err := LoadOrCreate(context.Background(), path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Config.MaxKeys != DefaultMaxKeys {
+			t.Fatalf("max keys = %d, want %d", result.Config.MaxKeys, DefaultMaxKeys)
+		}
+	})
+}
+
+func TestDurationUnmarshalRejectsNumericOverflow(t *testing.T) {
+	for _, raw := range []string{"9223372037", "-9223372037"} {
+		t.Run(raw, func(t *testing.T) {
+			var duration Duration
+			if err := json.Unmarshal([]byte(raw), &duration); err == nil || !strings.Contains(err.Error(), "overflow") {
+				t.Fatalf("UnmarshalJSON(%s) error = %v, want overflow error", raw, err)
+			}
+		})
+	}
+}
+
+func TestConfigValidationChecksSelfPublishWindow(t *testing.T) {
+	tests := []struct {
+		name     string
+		ttl      time.Duration
+		interval time.Duration
+		wantErr  bool
+	}{
+		{name: "protocol maximum", ttl: maxSelfPublishTTL, interval: time.Minute},
+		{name: "above protocol maximum", ttl: maxSelfPublishTTL + time.Second, interval: time.Minute, wantErr: true},
+		{name: "exact safety window", ttl: 29 * time.Second, interval: 7 * time.Second},
+		{name: "insufficient safety window", ttl: 28 * time.Second, interval: 7 * time.Second, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Default()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.SelfPublishTTL.Duration = tt.ttl
+			cfg.SelfPublishInterval.Duration = tt.interval
+
+			err = cfg.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestConfigValidationBoundsDHTFillWork(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*DHTConfig)
+		wantErr bool
+	}{
+		{name: "startup target bound", mutate: func(c *DHTConfig) { c.StartupFillTargets = maxDHTFillTargets + 1 }, wantErr: true},
+		{name: "startup worker bound", mutate: func(c *DHTConfig) { c.StartupFillWorkers = maxDHTFillWorkers + 1 }, wantErr: true},
+		{name: "startup crawl bound", mutate: func(c *DHTConfig) { c.StartupCrawlQueries = maxDHTCrawlQueries + 1 }, wantErr: true},
+		{name: "startup workers exceed targets", mutate: func(c *DHTConfig) { c.StartupFillTargets, c.StartupFillWorkers = 8, 9 }, wantErr: true},
+		{name: "startup total query bound", mutate: func(c *DHTConfig) { c.StartupFillTargets, c.StartupCrawlQueries = 4096, 257 }, wantErr: true},
+		{name: "periodic total query bound", mutate: func(c *DHTConfig) { c.FillTargets, c.FillCrawlQueries = 256, 257 }, wantErr: true},
+		{
+			name: "maximum valid work",
+			mutate: func(c *DHTConfig) {
+				c.StartupFillTargets, c.StartupFillWorkers, c.StartupCrawlQueries = 4096, 256, 256
+				c.FillTargets, c.FillWorkers, c.FillCrawlQueries = 256, 256, 256
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Default()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.mutate(&cfg.DHT)
+
+			err = cfg.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestConfigValidationRejectsBadSeed(t *testing.T) {
 	cfg, err := Default()
 	if err != nil {
@@ -181,15 +372,10 @@ func TestConfigValidationRejectsBadSeed(t *testing.T) {
 }
 
 func TestEnsureGlobalConfigDownloadsMissingFile(t *testing.T) {
-	const body = `{"dht":{"static_nodes":{"nodes":[]},"k":6,"a":3,"network_id":-239}}`
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(body))
-	}))
-	defer server.Close()
+	const body = validGlobalConfigJSON
 
 	path := filepath.Join(t.TempDir(), "global.config.json")
-	result, err := EnsureGlobalConfig(context.Background(), path, server.URL, false)
+	result, err := ensureGlobalConfigWithClient(context.Background(), staticHTTPClient(http.StatusOK, body, -1), path, "https://example.test/global.config.json", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +398,11 @@ func TestEnsureGlobalConfigSkipsExistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result, err := EnsureGlobalConfig(context.Background(), path, "http://127.0.0.1:1/global.config.json", false)
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("HTTP request should not be made for an existing global config")
+		return nil, nil
+	})}
+	result, err := ensureGlobalConfigWithClient(context.Background(), client, path, "https://example.test/global.config.json", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,19 +420,14 @@ func TestEnsureGlobalConfigSkipsExistingFile(t *testing.T) {
 }
 
 func TestEnsureGlobalConfigReplacesExistingFile(t *testing.T) {
-	const body = `{"dht":{"static_nodes":{"nodes":[]},"k":6,"a":3,"network_id":-239}}`
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(body))
-	}))
-	defer server.Close()
+	const body = validGlobalConfigJSON
 
 	path := filepath.Join(t.TempDir(), "global.config.json")
 	if err := os.WriteFile(path, []byte("existing"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	result, err := EnsureGlobalConfig(context.Background(), path, server.URL, true)
+	result, err := ensureGlobalConfigWithClient(context.Background(), staticHTTPClient(http.StatusOK, body, int64(len(body))), path, "https://example.test/global.config.json", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,13 +444,237 @@ func TestEnsureGlobalConfigReplacesExistingFile(t *testing.T) {
 	}
 }
 
-func TestLookupExternalIP(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"status":"success","query":"9.9.9.9"}`))
-	}))
-	defer server.Close()
+func TestEnsureGlobalConfigPreservesExistingFileOnInvalidDownload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "global.config.json")
+	const existing = "last known good config"
+	if err := os.WriteFile(path, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	ip, err := lookupExternalIP(context.Background(), server.Client(), server.URL)
+	result, err := ensureGlobalConfigWithClient(
+		context.Background(),
+		staticHTTPClient(http.StatusOK, `{"not_dht":true}`, -1),
+		path,
+		"https://example.test/global.config.json",
+		true,
+	)
+	if err == nil || !strings.Contains(err.Error(), "validate downloaded global config") {
+		t.Fatalf("EnsureGlobalConfig() error = %v, want validation error", err)
+	}
+	if result.Downloaded {
+		t.Fatal("invalid global config should not be marked as downloaded")
+	}
+	assertFileContents(t, path, existing)
+}
+
+func TestEnsureGlobalConfigRejectsSemanticallyInvalidDownload(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(map[string]any)
+		wantErr string
+	}{
+		{
+			name: "k above protocol maximum",
+			mutate: func(document map[string]any) {
+				document["dht"].(map[string]any)["k"] = maxDHTProtocolK + 1
+			},
+			wantErr: "dht.k",
+		},
+		{
+			name: "negative a",
+			mutate: func(document map[string]any) {
+				document["dht"].(map[string]any)["a"] = -1
+			},
+			wantErr: "dht.a",
+		},
+		{
+			name: "empty static nodes",
+			mutate: func(document map[string]any) {
+				document["dht"].(map[string]any)["static_nodes"].(map[string]any)["nodes"] = []any{}
+			},
+			wantErr: "at least one node",
+		},
+		{
+			name: "bad public key",
+			mutate: func(document map[string]any) {
+				globalConfigNode(document)["id"].(map[string]any)["key"] = "not-base64"
+			},
+			wantErr: "no usable bootstrap node",
+		},
+		{
+			name: "bad signature",
+			mutate: func(document map[string]any) {
+				globalConfigNode(document)["signature"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+			},
+			wantErr: "bad signature",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "global.config.json")
+			const existing = "last known good config"
+			if err := os.WriteFile(path, []byte(existing), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			document := validGlobalConfigDocument(t)
+			tt.mutate(document)
+			body, err := json.Marshal(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			result, err := ensureGlobalConfigWithClient(
+				context.Background(),
+				staticHTTPClient(http.StatusOK, string(body), int64(len(body))),
+				path,
+				"https://example.test/global.config.json",
+				true,
+			)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("EnsureGlobalConfig() error = %v, want containing %q", err, tt.wantErr)
+			}
+			if result.Downloaded {
+				t.Fatal("invalid global config should not be marked as downloaded")
+			}
+			assertFileContents(t, path, existing)
+		})
+	}
+}
+
+func TestValidateGlobalConfigAcceptsLegacyNetworkID(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{
+			name: "missing",
+			mutate: func(document map[string]any) {
+				delete(document["dht"].(map[string]any), "network_id")
+			},
+		},
+		{
+			name: "unknown",
+			mutate: func(document map[string]any) {
+				document["dht"].(map[string]any)["network_id"] = unknownDHTNetworkID
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			document := validGlobalConfigDocument(t)
+			test.mutate(document)
+			data, err := json.Marshal(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = validateGlobalConfig(bytes.NewReader(data)); err != nil {
+				t.Fatalf("legacy global config rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateGlobalConfigAcceptsDefaultKA(t *testing.T) {
+	document := validGlobalConfigDocument(t)
+	dhtConfig := document["dht"].(map[string]any)
+	dhtConfig["k"] = 0
+	dhtConfig["a"] = 0
+	body, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = validateGlobalConfig(strings.NewReader(string(body))); err != nil {
+		t.Fatalf("validateGlobalConfig() error = %v", err)
+	}
+}
+
+func TestValidateGlobalConfigRejectsSignedNodeWithoutDialAddress(t *testing.T) {
+	const networkID = int32(-239)
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	key := ed25519.NewKeyFromSeed(seed)
+	pub := key.Public().(ed25519.PublicKey)
+	list := &address.List{
+		Addresses: []address.Address{
+			&address.QUIC{IP: net.IPv4(1, 2, 3, 4).To4(), Port: 22096},
+		},
+		Version:    1,
+		ReinitDate: 1,
+	}
+	node, err := dht.BuildSignedNode(keys.PublicKeyED25519{Key: pub}, list, 1, networkID, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"@type": "config.global",
+		"dht": map[string]any{
+			"@type":      "dht.config.global",
+			"k":          6,
+			"a":          3,
+			"network_id": networkID,
+			"static_nodes": map[string]any{
+				"@type": "dht.nodes",
+				"nodes": []any{map[string]any{
+					"@type": "dht.node",
+					"id": map[string]any{
+						"@type": "pub.ed25519",
+						"key":   base64.StdEncoding.EncodeToString(pub),
+					},
+					"addr_list": map[string]any{
+						"@type":       "adnl.addressList",
+						"addrs":       []any{map[string]any{"@type": "adnl.address.quic", "ip": 16909060, "port": 22096}},
+						"version":     1,
+						"reinit_date": 1,
+						"priority":    0,
+						"expire_at":   0,
+					},
+					"version":   1,
+					"signature": base64.StdEncoding.EncodeToString(node.Signature),
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = validateGlobalConfig(strings.NewReader(string(body)))
+	if err == nil || !strings.Contains(err.Error(), "no dialable unicast address") {
+		t.Fatalf("validateGlobalConfig() error = %v, want no dialable address", err)
+	}
+}
+
+func TestEnsureGlobalConfigPreservesExistingFileOnOversizeDownload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "global.config.json")
+	const existing = "last known good config"
+	if err := os.WriteFile(path, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	body := strings.Repeat("x", maxGlobalConfigSize+1)
+	result, err := ensureGlobalConfigWithClient(
+		context.Background(),
+		staticHTTPClient(http.StatusOK, body, -1),
+		path,
+		"https://example.test/global.config.json",
+		true,
+	)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("EnsureGlobalConfig() error = %v, want size error", err)
+	}
+	if result.Downloaded {
+		t.Fatal("oversize global config should not be marked as downloaded")
+	}
+	assertFileContents(t, path, existing)
+}
+
+func TestLookupExternalIP(t *testing.T) {
+	client := staticHTTPClient(http.StatusOK, `{"status":"success","query":"9.9.9.9"}`, -1)
+	ip, err := lookupExternalIP(context.Background(), client, "https://example.test/ip")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,3 +699,112 @@ func TestConfigValidationRejectsBadMetrics(t *testing.T) {
 		t.Fatal("expected bad metrics namespace to fail")
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func staticHTTPClient(status int, body string, contentLength int64) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    status,
+			Status:        http.StatusText(status),
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: contentLength,
+			Header:        make(http.Header),
+			Request:       req,
+		}, nil
+	})}
+}
+
+func defaultConfigDocument(t *testing.T) map[string]any {
+	t.Helper()
+	cfg, err := Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err = json.Unmarshal(data, &document); err != nil {
+		t.Fatal(err)
+	}
+	return document
+}
+
+func writeJSONDocument(t *testing.T, path string, document map[string]any) {
+	t.Helper()
+	data, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertFileContents(t *testing.T, path string, want string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != want {
+		t.Fatalf("file contents = %q, want %q", data, want)
+	}
+}
+
+func validGlobalConfigDocument(t *testing.T) map[string]any {
+	t.Helper()
+	var document map[string]any
+	if err := json.Unmarshal([]byte(validGlobalConfigJSON), &document); err != nil {
+		t.Fatal(err)
+	}
+	return document
+}
+
+func globalConfigNode(document map[string]any) map[string]any {
+	return document["dht"].(map[string]any)["static_nodes"].(map[string]any)["nodes"].([]any)[0].(map[string]any)
+}
+
+const validGlobalConfigJSON = `{
+  "@type": "config.global",
+  "dht": {
+    "@type": "dht.config.global",
+    "k": 6,
+    "a": 3,
+    "network_id": -239,
+    "static_nodes": {
+      "@type": "dht.nodes",
+      "nodes": [
+        {
+          "@type": "dht.node",
+          "id": {
+            "@type": "pub.ed25519",
+            "key": "6PGkPQSbyFp12esf1NqmDOaLoFA8i9+Mp5+cAx5wtTU="
+          },
+          "addr_list": {
+            "@type": "adnl.addressList",
+            "addrs": [
+              {
+                "@type": "adnl.address.udp",
+                "ip": -1185526007,
+                "port": 22096
+              }
+            ],
+            "version": 0,
+            "reinit_date": 0,
+            "priority": 0,
+            "expire_at": 0
+          },
+          "version": -1,
+          "signature": "L4N1+dzXLlkmT5iPnvsmsixzXU0L6kPKApqMdcrGP5d9ssMhn69SzHFK+yIzvG6zQ9oRb4TnqPBaKShjjj2OBg=="
+        }
+      ]
+    }
+  }
+}`

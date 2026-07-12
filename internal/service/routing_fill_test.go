@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"dht-server/internal/config"
 	"dht-server/internal/dht"
@@ -15,11 +16,15 @@ type fakeDHTRoutingFillServer struct {
 	stats      dht.RoutingTableStats
 	calls      atomic.Int32
 	maxQueries atomic.Int32
+	crawl      func(context.Context, []byte, int)
 }
 
 func (f *fakeDHTRoutingFillServer) CrawlNodes(ctx context.Context, keyID []byte, maxQueries int) []*dht.Node {
 	f.calls.Add(1)
 	f.maxQueries.Store(int32(maxQueries))
+	if f.crawl != nil {
+		f.crawl(ctx, keyID, maxQueries)
+	}
 	return nil
 }
 
@@ -98,6 +103,41 @@ func TestDHTRoutingFillerFillRunsLookups(t *testing.T) {
 	}
 	if got := server.maxQueries.Load(); got != 7 {
 		t.Fatalf("crawl queries = %d, want 7", got)
+	}
+}
+
+func TestDHTRoutingFillJoinsAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	server := &fakeDHTRoutingFillServer{
+		crawl: func(ctx context.Context, _ []byte, _ int) {
+			close(started)
+			<-ctx.Done()
+		},
+	}
+	done := startDHTRoutingFill(ctx, server, make([]byte, 32), config.DHTConfig{
+		StartupFillTargets:  1,
+		StartupFillWorkers:  1,
+		StartupCrawlQueries: 1,
+		FillTargets:         1,
+		FillWorkers:         1,
+		FillCrawlQueries:    1,
+		FillInterval:        config.Duration{Duration: time.Hour},
+	})
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		cancel()
+		<-done
+		t.Fatal("routing fill did not start")
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("routing fill did not join after cancellation")
 	}
 }
 

@@ -2,6 +2,7 @@ package dht
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xssnick/tonutils-go/adnl"
@@ -29,18 +31,17 @@ const (
 	serverRepublishJitter     = time.Second
 	serverCleanupInterval     = time.Second
 	serverCleanupJitter       = time.Second
-	serverBucketFillInterval  = 10 * time.Second
-	serverBucketFillJitter    = 10 * time.Second
-	serverBucketFillTargets   = 4
-	serverBucketFillWorkers   = 2
-	serverStartupFillTargets  = 24
-	serverStartupFillWorkers  = 4
 	serverRefreshWorkers      = 16
 	defaultMemoryStoreMaxKeys = 100000
 	serverRepublishScanLimit  = 64
+	serverStoreLockStripes    = 1024
+	serverLifecycleClosing    = uint64(1) << 63
 )
 
-var errReverseConnectionsDisabled = errors.New("dht reverse connections are disabled")
+var (
+	errReverseConnectionsDisabled = errors.New("dht reverse connections are disabled")
+	errServerClosed               = errors.New("dht server is closed")
+)
 
 type localStoreError struct {
 	err error
@@ -68,11 +69,15 @@ type Server struct {
 
 	key ed25519.PrivateKey
 
+	selfNodeCache   atomic.Pointer[selfNodeCache]
+	selfNodeCacheMx sync.Mutex
+
 	store ValueStore
 	done  chan struct{}
 
-	mx        sync.RWMutex
-	ourValues map[string]*Value
+	mx            sync.RWMutex
+	ourValues     map[string]*ownedValueItem
+	ourValueOrder *list.List
 
 	storeHookMx sync.RWMutex
 	storeHook   StoreHook
@@ -83,13 +88,37 @@ type Server struct {
 	queryAdmissionHookMx sync.RWMutex
 	queryAdmissionHook   QueryAdmissionHook
 
-	fillBucketCursor int
+	storeKeyLocks [serverStoreLockStripes]sync.Mutex
 
-	republishMx         sync.Mutex
-	republishOwnKeys    [][]byte
-	republishOwnIndex   int
-	republishStoreKeys  [][]byte
-	republishStoreIndex int
+	lifecycleState atomic.Uint64
+	activeDone     chan struct{}
+	closeOnce      sync.Once
+	closeDone      chan struct{}
+	closeErr       error
+
+	republishMx             sync.Mutex
+	republishOwnCursor      *list.Element
+	republishStoreIterator  ValueStoreKeyIterator
+	republishStoreKeys      [][]byte
+	republishStoreIndex     int
+	republishStoreCursor    [32]byte
+	republishStoreCursorSet bool
+	republishStorePageDone  bool
+}
+
+// selfNodeCache is immutable after publication. prefix has a full-capacity
+// slice so appending a query payload can never overwrite the cached bytes.
+type selfNodeCache struct {
+	unix   int64
+	node   *Node
+	prefix []byte
+}
+
+type ownedValueItem struct {
+	mapKey string
+	keyID  [32]byte
+	value  *Value
+	elem   *list.Element
 }
 
 func NewServer(gateway Gateway, key ed25519.PrivateKey, nodes []*Node, store ValueStore) (*Server, error) {
@@ -118,11 +147,14 @@ func newServer(gateway Gateway, key ed25519.PrivateKey, nodes []*Node, networkID
 	}
 
 	s := &Server{
-		Client:    client,
-		key:       key,
-		store:     store,
-		done:      make(chan struct{}),
-		ourValues: map[string]*Value{},
+		Client:        client,
+		key:           key,
+		store:         store,
+		done:          make(chan struct{}),
+		activeDone:    make(chan struct{}),
+		closeDone:     make(chan struct{}),
+		ourValues:     map[string]*ownedValueItem{},
+		ourValueOrder: list.New(),
 	}
 
 	s.Client.queryPrefix = s.queryPrefix
@@ -181,14 +213,49 @@ func (s *Server) SetQueryAdmissionHook(hook QueryAdmissionHook) {
 }
 
 func (s *Server) Close() error {
-	s.Client.Close()
-	if s.done != nil {
-		<-s.done
+	s.closeOnce.Do(func() {
+		if active := s.lifecycleState.Or(serverLifecycleClosing) &^ serverLifecycleClosing; active == 0 {
+			close(s.activeDone)
+		}
+
+		s.Client.Close()
+		<-s.activeDone
+		if s.done != nil {
+			<-s.done
+		}
+		if s.republishStoreIterator != nil {
+			_ = s.republishStoreIterator.Close()
+			s.republishStoreIterator = nil
+		}
+		if s.store != nil {
+			s.closeErr = s.store.Close()
+		}
+		close(s.closeDone)
+	})
+
+	<-s.closeDone
+	return s.closeErr
+}
+
+// beginOperation uses one atomic state word so lifecycle admission does not add
+// a global mutex to the hot request path. The high bit closes admission and the
+// remaining bits count active operations.
+func (s *Server) beginOperation() bool {
+	for {
+		state := s.lifecycleState.Load()
+		if state&serverLifecycleClosing != 0 {
+			return false
+		}
+		if s.lifecycleState.CompareAndSwap(state, state+1) {
+			return true
+		}
 	}
-	if s.store != nil {
-		_ = s.store.Close()
+}
+
+func (s *Server) endOperation() {
+	if state := s.lifecycleState.Add(^uint64(0)); state == serverLifecycleClosing {
+		close(s.activeDone)
 	}
-	return nil
 }
 
 func (s *Server) StoreAddress(
@@ -303,6 +370,11 @@ func (s *Server) FindAddresses(ctx context.Context, key []byte) (*address.List, 
 }
 
 func (s *Server) FindValue(ctx context.Context, key *Key, continuation ...*Continuation) (*Value, *Continuation, error) {
+	if !s.beginOperation() {
+		return nil, nil, errServerClosed
+	}
+	defer s.endOperation()
+
 	id, err := tl.Hash(key)
 	if err != nil {
 		return nil, nil, err
@@ -337,26 +409,68 @@ func (s *Server) Store(
 	ttl time.Duration,
 	ownerKey ed25519.PrivateKey,
 ) (storedCount int, idKey []byte, err error) {
+	if !s.beginOperation() {
+		return 0, nil, errServerClosed
+	}
+	defer s.endOperation()
+
 	val, idKey, err := buildStoreValue(id, name, index, value, rule, ttl, ownerKey)
 	if err != nil {
 		return 0, nil, err
 	}
 
-	s.mx.Lock()
-	s.ourValues[string(idKey)] = cloneValue(&val)
-	s.mx.Unlock()
+	mapKey := string(idKey)
+	owned := s.setOwnedValue(mapKey, idKey, &val)
 
 	storedCount, err = s.storePreparedValue(ctx, &val, idKey)
 	if err != nil {
 		var localErr *localStoreError
 		if errors.As(err, &localErr) {
-			s.mx.Lock()
-			delete(s.ourValues, string(idKey))
-			s.mx.Unlock()
+			s.removeOwnedValueIfCurrent(mapKey, owned)
 			return 0, nil, err
 		}
 	}
 	return storedCount, idKey, err
+}
+
+func (s *Server) setOwnedValue(mapKey string, keyID []byte, value *Value) *Value {
+	owned := cloneValue(value)
+
+	s.mx.Lock()
+	defer s.mx.Unlock()
+
+	if item := s.ourValues[mapKey]; item != nil {
+		item.value = owned
+		return owned
+	}
+
+	item := &ownedValueItem{mapKey: mapKey, value: owned}
+	copy(item.keyID[:], keyID)
+	item.elem = s.ourValueOrder.PushBack(item)
+	s.ourValues[mapKey] = item
+	return owned
+}
+
+func (s *Server) removeOwnedValueIfCurrent(mapKey string, failed *Value) {
+	s.mx.Lock()
+	defer s.mx.Unlock()
+
+	item := s.ourValues[mapKey]
+	if item == nil || item.value != failed {
+		return
+	}
+	s.removeOwnedValueLocked(item)
+}
+
+func (s *Server) removeOwnedValueLocked(item *ownedValueItem) {
+	if item == nil {
+		return
+	}
+	if s.republishOwnCursor == item.elem {
+		s.republishOwnCursor = item.elem.Next()
+	}
+	delete(s.ourValues, item.mapKey)
+	s.ourValueOrder.Remove(item.elem)
 }
 
 func (s *Server) storePreparedValue(ctx context.Context, val *Value, keyID []byte) (storedCount int, err error) {
@@ -414,9 +528,17 @@ func (s *Server) RequestReversePing(ctx context.Context, clientID []byte) error 
 
 func (s *Server) handlePeer(peer adnl.Peer) error {
 	peer.SetQueryHandler(func(msg *adnl.MessageQuery) error {
+		if !s.beginOperation() {
+			return errServerClosed
+		}
+		defer s.endOperation()
 		return s.handleQuery(peer, msg)
 	})
 	peer.SetCustomMessageHandler(func(msg *adnl.MessageCustom) error {
+		if !s.beginOperation() {
+			return errServerClosed
+		}
+		defer s.endOperation()
 		return s.handleMessage(peer, msg)
 	})
 	return nil
@@ -457,11 +579,16 @@ func (s *Server) handleQuery(peer adnl.Peer, msg *adnl.MessageQuery) (err error)
 	}
 	s.absorbSenderNode(peer, sender)
 
-	clientIP := peerRemoteIP(peer)
-	queryType := reflect.TypeOf(payload)
+	logger := Logger
+	var clientIP string
+	var queryType reflect.Type
+	if logger != nil {
+		clientIP = peerRemoteIP(peer)
+		queryType = reflect.TypeOf(payload)
+	}
 	answer := func(result tl.Serializable) error {
-		if Logger != nil {
-			Logger(
+		if logger != nil {
+			logger(
 				"[DHT DEBUG] answering",
 				reflect.TypeOf(result),
 				"to", queryType,
@@ -469,7 +596,10 @@ func (s *Server) handleQuery(peer adnl.Peer, msg *adnl.MessageQuery) (err error)
 				"qid", fmt.Sprintf("%x", msg.ID),
 			)
 		}
-		return peer.Answer(context.Background(), msg.ID, result)
+
+		ctx, cancel := context.WithTimeout(s.globalCtx, queryTimeout)
+		defer cancel()
+		return peer.Answer(ctx, msg.ID, result)
 	}
 
 	switch q := payload.(type) {
@@ -478,8 +608,8 @@ func (s *Server) handleQuery(peer adnl.Peer, msg *adnl.MessageQuery) (err error)
 	case FindNode:
 		return answer(NodesList{List: s.getNearestNodes(q.Key, s.limitK(q.K))})
 	case FindValue:
-		if Logger != nil {
-			Logger(
+		if logger != nil {
+			logger(
 				"[DHT DEBUG] findValue query",
 				fmt.Sprintf("%x", q.Key),
 				"client_ip", clientIP,
@@ -488,8 +618,8 @@ func (s *Server) handleQuery(peer adnl.Peer, msg *adnl.MessageQuery) (err error)
 		}
 		value, err := s.getStoredValue(q.Key)
 		if err != nil {
-			if Logger != nil {
-				Logger(
+			if logger != nil {
+				logger(
 					"[DHT DEBUG] findValue getStoredValue err",
 					err,
 					"client_ip", clientIP,
@@ -499,8 +629,8 @@ func (s *Server) handleQuery(peer adnl.Peer, msg *adnl.MessageQuery) (err error)
 			return err
 		}
 		if value != nil {
-			if Logger != nil {
-				Logger(
+			if logger != nil {
+				logger(
 					"[DHT DEBUG] findValue hit",
 					"name", string(value.KeyDescription.Key.Name),
 					"idx", value.KeyDescription.Key.Index,
@@ -512,8 +642,8 @@ func (s *Server) handleQuery(peer adnl.Peer, msg *adnl.MessageQuery) (err error)
 			}
 			return answer(ValueFoundResult{Value: *value})
 		}
-		if Logger != nil {
-			Logger(
+		if logger != nil {
+			logger(
 				"[DHT DEBUG] findValue miss",
 				"client_ip", clientIP,
 				"qid", fmt.Sprintf("%x", msg.ID),
@@ -533,7 +663,7 @@ func (s *Server) handleQuery(peer adnl.Peer, msg *adnl.MessageQuery) (err error)
 		if err = s.callStoreHook(peer, keyID, q.Value); err != nil {
 			return err
 		}
-		if err = s.storeIn(keyID, q.Value); err != nil {
+		if err = s.storeValidatedIn(keyID, q.Value); err != nil {
 			return err
 		}
 		return answer(Stored{})
@@ -604,43 +734,98 @@ func (s *Server) handleMessage(peer adnl.Peer, msg *adnl.MessageCustom) error {
 }
 
 func (s *Server) queryPrefix() ([]byte, error) {
-	node, err := s.selfNode()
+	cache, err := s.cachedSelfNode()
 	if err != nil {
 		return nil, err
 	}
-	return tl.Serialize(Query{Node: node}, true)
+	return cache.prefix, nil
 }
 
 func (s *Server) selfNode() (*Node, error) {
+	cache, err := s.cachedSelfNode()
+	if err != nil {
+		return nil, err
+	}
+	return cache.node, nil
+}
+
+func (s *Server) cachedSelfNode() (*selfNodeCache, error) {
+	now := time.Now().Unix()
+	if cache := s.selfNodeCache.Load(); cache != nil && cache.unix == now {
+		return cache, nil
+	}
+
+	s.selfNodeCacheMx.Lock()
+	defer s.selfNodeCacheMx.Unlock()
+
+	// Building and signing a descriptor is intentionally outside the request
+	// hot path. Recheck after taking the slow-path lock so concurrent queries
+	// share one immutable descriptor and one serialized prefix per second.
+	now = time.Now().Unix()
+	if cache := s.selfNodeCache.Load(); cache != nil && cache.unix == now {
+		return cache, nil
+	}
+
 	addrList := s.gateway.GetAddressList()
-	return BuildSignedNode(
+	node, err := BuildSignedNode(
 		keys.PublicKeyED25519{Key: s.key.Public().(ed25519.PublicKey)},
-		cloneAddressList(&addrList),
-		int32(time.Now().Unix()),
+		&addrList,
+		int32(now),
 		s.networkID,
 		s.key,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	prefix, err := tl.Serialize(Query{Node: node}, true)
+	if err != nil {
+		return nil, err
+	}
+	prefix = prefix[:len(prefix):len(prefix)]
+	cache := &selfNodeCache{unix: now, node: node, prefix: prefix}
+	s.selfNodeCache.Store(cache)
+	return cache, nil
 }
 
 func (s *Server) absorbSenderNode(peer adnl.Peer, node *Node) {
-	if node == nil {
-		return
-	}
-	if err := node.validate(0, s.networkID); err != nil {
+	if peer == nil || node == nil {
 		return
 	}
 
-	id, err := tl.Hash(node.ID)
+	pub, ok := node.ID.(keys.PublicKeyED25519)
+	if !ok || len(pub.Key) != ed25519.PublicKeySize {
+		return
+	}
+	id, err := tl.Hash(pub)
 	if err != nil || !bytes.Equal(id, peer.GetID()) {
 		return
 	}
 
-	_, addr, err := firstDialAddressFromList(node.AddrList)
+	if node.AddrList == nil {
+		return
+	}
+	addresses := node.AddrList.Addresses
+	if len(addresses) > 5 {
+		addresses = addresses[:5]
+	}
+	_, addr, err := firstDialAddress(addresses)
 	if err != nil || !sameDialAddress(addr, peer.RemoteAddr()) {
 		return
 	}
 
-	_, _ = s.addNodeWithStatus(node, true)
+	// A matching routing descriptor was already signature-validated when it
+	// entered the table. The authenticated peer proves the same ID and dial
+	// address, so only promote the trusted descriptor; never retain fields from
+	// the unverified wire object on this fast path.
+	if s.markExistingNodeReadyIfMatches(id, addr, node.Version) {
+		return
+	}
+
+	if err := node.validate(0, s.networkID); err != nil {
+		return
+	}
+	_, _ = s.addNodeChecked(node, true, true)
 }
 
 func (s *Server) callStoreHook(peer adnl.Peer, keyID []byte, value *Value) error {
@@ -693,10 +878,14 @@ func (s *Server) getNearestNodes(key []byte, k int) []*Node {
 		}
 
 		for _, node := range nodes {
-			if node == nil || node.node == nil {
+			if node == nil {
 				continue
 			}
-			result = append(result, node.asNode())
+			exported := node.asNode()
+			if exported == nil {
+				continue
+			}
+			result = append(result, exported)
 			if len(result) >= k {
 				return
 			}
@@ -722,6 +911,10 @@ func (s *Server) getNearestNodes(key []byte, k int) []*Node {
 }
 
 func (s *Server) getStoredValue(keyID []byte) (*Value, error) {
+	keyLock := s.storeKeyLock(keyID)
+	keyLock.Lock()
+	defer keyLock.Unlock()
+
 	value, err := s.store.Get(keyID)
 	if err != nil || value == nil {
 		return value, err
@@ -740,15 +933,36 @@ func (s *Server) storeIn(keyID []byte, value *Value) error {
 	if err := checkValueWithNetworkID(keyID, value, s.networkID); err != nil {
 		return err
 	}
-	now := time.Now().Unix()
-	if err := checkValueTTLAt(value.TTL, now); err != nil {
-		return err
+	return s.storeValidatedIn(keyID, value)
+}
+
+// storeValidatedIn stores a value whose key, signature, and update rule were
+// already checked by the caller. Inbound Store queries use this after running
+// their hook, avoiding a second cryptographic validation on the request path.
+func (s *Server) storeValidatedIn(keyID []byte, value *Value) error {
+	if value == nil {
+		return fmt.Errorf("nil value")
 	}
+	now := time.Now().Unix()
 	if int64(value.TTL) <= now {
 		return nil
 	}
 	if s.distance(keyID, s.k+10) >= s.k+10 {
 		return nil
+	}
+
+	keyLock := s.storeKeyLock(keyID)
+	keyLock.Lock()
+	defer keyLock.Unlock()
+
+	if updater, ok := s.store.(valueStoreUpdater); ok {
+		_, err := updater.Update(keyID, func(current *Value) (*Value, bool, error) {
+			if current == nil {
+				return value, true, nil
+			}
+			return mergeValue(current, value)
+		})
+		return err
 	}
 
 	current, err := s.store.Get(keyID)
@@ -767,6 +981,17 @@ func (s *Server) storeIn(keyID []byte, value *Value) error {
 		return nil
 	}
 	return s.store.Put(keyID, merged)
+}
+
+func (s *Server) storeKeyLock(keyID []byte) *sync.Mutex {
+	var prefix uint16
+	if len(keyID) > 0 {
+		prefix = uint16(keyID[0]) << 8
+	}
+	if len(keyID) > 1 {
+		prefix |= uint16(keyID[1])
+	}
+	return &s.storeKeyLocks[int(prefix)&(serverStoreLockStripes-1)]
 }
 
 func (s *Server) distance(keyID []byte, max int) int {
@@ -790,19 +1015,16 @@ func (s *Server) distance(keyID []byte, max int) int {
 func (s *Server) maintenanceLoop() {
 	defer close(s.done)
 
-	s.startupFillBuckets()
-
 	now := time.Now()
 	nextRefresh := now.Add(jitteredInterval(serverMaintenanceInterval, serverMaintenanceJitter))
 	nextRepublish := now.Add(jitteredInterval(serverRepublishInterval, serverRepublishJitter))
 	nextCleanup := now.Add(jitteredInterval(serverCleanupInterval, serverCleanupJitter))
-	nextFill := now.Add(jitteredInterval(serverBucketFillInterval, serverBucketFillJitter))
 
-	timer := time.NewTimer(time.Until(earliestTime(nextRefresh, nextRepublish, nextCleanup, nextFill)))
+	timer := time.NewTimer(time.Until(earliestTime(nextRefresh, nextRepublish, nextCleanup)))
 	defer timer.Stop()
 
 	for {
-		resetTimer(timer, time.Until(earliestTime(nextRefresh, nextRepublish, nextCleanup, nextFill)))
+		resetTimer(timer, time.Until(earliestTime(nextRefresh, nextRepublish, nextCleanup)))
 
 		select {
 		case <-s.globalCtx.Done():
@@ -824,11 +1046,6 @@ func (s *Server) maintenanceLoop() {
 		if !now.Before(nextCleanup) {
 			s.cleanup()
 			nextCleanup = time.Now().Add(jitteredInterval(serverCleanupInterval, serverCleanupJitter))
-		}
-		now = time.Now()
-		if !now.Before(nextFill) {
-			s.fillBuckets()
-			nextFill = time.Now().Add(jitteredInterval(serverBucketFillInterval, serverBucketFillJitter))
 		}
 	}
 }
@@ -920,205 +1137,6 @@ func (s *Server) promoteReadyNodes() {
 	}
 }
 
-func (s *Server) startupFillBuckets() {
-	targets := serverStartupFillTargets
-	if targets <= 0 {
-		return
-	}
-
-	workers := serverStartupFillWorkers
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > targets {
-		workers = targets
-	}
-
-	jobs := make(chan []byte, workers)
-	var wg sync.WaitGroup
-
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-
-			for keyID := range jobs {
-				ctx, cancel := context.WithTimeout(s.globalCtx, queryTimeout)
-				s.collectNearestNodes(ctx, keyID)
-				cancel()
-			}
-		}()
-	}
-
-	for i := 0; i < targets; i++ {
-		keyID := bucketFillKey(s.selfID, startupFillBucketBit(i, targets))
-		select {
-		case <-s.globalCtx.Done():
-			close(jobs)
-			wg.Wait()
-			return
-		case jobs <- keyID:
-		}
-	}
-
-	close(jobs)
-	wg.Wait()
-	s.promoteReadyNodes()
-}
-
-func (s *Server) fillBuckets() {
-	s.promoteReadyNodes()
-	keys := s.bucketFillKeys(serverBucketFillTargets)
-	if len(keys) == 0 {
-		return
-	}
-
-	workers := serverBucketFillWorkers
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > len(keys) {
-		workers = len(keys)
-	}
-
-	jobs := make(chan []byte, workers)
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-
-			for keyID := range jobs {
-				ctx, cancel := context.WithTimeout(s.globalCtx, queryTimeout)
-				s.collectNearestNodes(ctx, keyID)
-				cancel()
-			}
-		}()
-	}
-
-	for _, keyID := range keys {
-		select {
-		case <-s.globalCtx.Done():
-			close(jobs)
-			wg.Wait()
-			return
-		case jobs <- keyID:
-		}
-	}
-
-	close(jobs)
-	wg.Wait()
-	s.promoteReadyNodes()
-}
-
-func (s *Server) bucketFillKeys(max int) [][]byte {
-	if max <= 0 {
-		return nil
-	}
-
-	keys := make([][]byte, 0, max)
-	used := make(map[int]struct{}, max)
-	for len(keys) < max {
-		bit, ok := s.nextFillBucket(used)
-		if !ok {
-			break
-		}
-		used[bit] = struct{}{}
-		keys = append(keys, bucketFillKey(s.selfID, bit))
-	}
-	if len(keys) == 0 {
-		keys = append(keys, randomBucketFillKey(s.selfID))
-	}
-	return keys
-}
-
-func (s *Server) nextFillBucket(skip map[int]struct{}) (int, bool) {
-	start := s.fillBucketCursor % len(s.buckets)
-	if bit, ok := s.findBucketFrom(start, skip, func(active, backup int) bool {
-		return active == 0
-	}); ok {
-		s.fillBucketCursor = (bit + 1) % len(s.buckets)
-		return bit, true
-	}
-	if bit, ok := s.findBucketFrom(start, skip, func(active, backup int) bool {
-		return active < s.k
-	}); ok {
-		s.fillBucketCursor = (bit + 1) % len(s.buckets)
-		return bit, true
-	}
-	return 0, false
-}
-
-func (s *Server) findBucketFrom(start int, skip map[int]struct{}, match func(active, backup int) bool) (int, bool) {
-	for offset := 0; offset < len(s.buckets); offset++ {
-		bit := (start + offset) % len(s.buckets)
-		if _, ok := skip[bit]; ok {
-			continue
-		}
-		active, backup := s.buckets[bit].nodeCounts()
-		if match(active, backup) {
-			return bit, true
-		}
-	}
-	return 0, false
-}
-
-func startupFillBucketBit(idx, total int) int {
-	if total <= 1 {
-		return 0
-	}
-	bit := idx * 255 / (total - 1)
-	if bit < 0 {
-		return 0
-	}
-	if bit > 255 {
-		return 255
-	}
-	return bit
-}
-
-func bucketFillKey(selfID []byte, bucketBit int) []byte {
-	keyID := make([]byte, 32)
-	for i := range keyID {
-		keyID[i] = byte(rand.UintN(256))
-	}
-
-	maxBits := len(selfID) * 8
-	if maxBits > len(keyID)*8 {
-		maxBits = len(keyID) * 8
-	}
-	if maxBits == 0 {
-		return keyID
-	}
-	if bucketBit < 0 {
-		bucketBit = 0
-	} else if bucketBit >= maxBits {
-		bucketBit = maxBits - 1
-	}
-
-	for bit := 0; bit < bucketBit; bit++ {
-		setBit(keyID, bit, bitAt(selfID, bit))
-	}
-	setBit(keyID, bucketBit, !bitAt(selfID, bucketBit))
-	return keyID
-}
-
-func randomBucketFillKey(selfID []byte) []byte {
-	keyID := make([]byte, 32)
-	for i := range keyID {
-		keyID[i] = byte(rand.UintN(256))
-	}
-
-	sameBits := 64 - rand.IntN(1<<uint(rand.IntN(7)))
-	if max := len(selfID) * 8; sameBits > max {
-		sameBits = max
-	}
-	for bit := 0; bit < sameBits; bit++ {
-		setBit(keyID, bit, bitAt(selfID, bit))
-	}
-	return keyID
-}
-
 func (s *Server) republishValues() {
 	s.republishMx.Lock()
 	defer s.republishMx.Unlock()
@@ -1129,10 +1147,15 @@ func (s *Server) republishValues() {
 }
 
 func (s *Server) republishOwnedValue(now int64) []byte {
-	s.ensureOwnedRepublishKeys()
-	for i := 0; i < serverRepublishScanLimit && s.republishOwnIndex < len(s.republishOwnKeys); i++ {
-		keyID, value := s.nextOwnedRepublishValue(now)
+	for i := 0; i < serverRepublishScanLimit; i++ {
+		keyID, value, done := s.nextOwnedRepublishValue(now)
+		if keyID == nil {
+			return nil
+		}
 		if value == nil {
+			if done {
+				return nil
+			}
 			continue
 		}
 		ctx, cancel := context.WithTimeout(s.globalCtx, queryTimeout)
@@ -1143,36 +1166,25 @@ func (s *Server) republishOwnedValue(now int64) []byte {
 	return nil
 }
 
-func (s *Server) ensureOwnedRepublishKeys() {
-	if s.republishOwnIndex >= len(s.republishOwnKeys) {
-		s.republishOwnKeys = s.ownedValueKeys()
-		s.republishOwnIndex = 0
+func (s *Server) nextOwnedRepublishValue(now int64) (keyID []byte, value *Value, done bool) {
+	s.mx.Lock()
+	defer s.mx.Unlock()
+
+	elem := s.republishOwnCursor
+	if elem == nil {
+		elem = s.ourValueOrder.Front()
 	}
-}
-
-func (s *Server) nextOwnedRepublishValue(now int64) ([]byte, *Value) {
-	keyID := s.republishOwnKeys[s.republishOwnIndex]
-	s.republishOwnIndex++
-
-	s.mx.RLock()
-	value := cloneValue(s.ourValues[string(keyID)])
-	s.mx.RUnlock()
-	if value == nil || int64(value.TTL) <= now+60 {
-		return keyID, nil
+	if elem == nil {
+		return nil, nil, true
 	}
-	return keyID, value
-}
 
-func (s *Server) ownedValueKeys() [][]byte {
-	s.mx.RLock()
-	keys := make([][]byte, 0, len(s.ourValues))
-	for keyID := range s.ourValues {
-		keys = append(keys, []byte(keyID))
+	item := elem.Value.(*ownedValueItem)
+	s.republishOwnCursor = elem.Next()
+	done = s.republishOwnCursor == nil
+	if item.value == nil || int64(item.value.TTL) <= now+60 {
+		return item.keyID[:], nil, done
 	}
-	s.mx.RUnlock()
-
-	sortKeyBytes(keys)
-	return keys
+	return item.keyID[:], cloneValue(item.value), done
 }
 
 func (s *Server) republishStoredValue(now int64, ownedKey []byte) {
@@ -1190,7 +1202,15 @@ func (s *Server) republishStoredValue(now int64, ownedKey []byte) {
 		}
 		dist := s.distance(keyID, s.k+10)
 		if dist >= s.k+10 {
-			_ = s.store.Delete(keyID)
+			keyLock := s.storeKeyLock(keyID)
+			keyLock.Lock()
+			// Routing membership can change between the initial scan and the
+			// serialized delete. Recheck while holding the same key stripe used
+			// by Store so a concurrent renewal cannot race this decision.
+			if s.distance(keyID, s.k+10) >= s.k+10 {
+				_ = s.store.Delete(keyID)
+			}
+			keyLock.Unlock()
 			continue
 		}
 		if dist != 0 || !needRepublish(value) {
@@ -1208,14 +1228,61 @@ func (s *Server) republishStoredValue(now int64, ownedKey []byte) {
 }
 
 func (s *Server) ensureStoredRepublishKeys() bool {
-	if s.republishStoreIndex >= len(s.republishStoreKeys) {
-		keys, err := s.storedValueKeys()
-		if err != nil || len(keys) == 0 {
+	if s.republishStoreIndex < len(s.republishStoreKeys) {
+		return true
+	}
+
+	s.republishStoreKeys = nil
+	s.republishStoreIndex = 0
+	if provider, ok := s.store.(valueStoreKeyIteratorProvider); ok {
+		if s.republishStoreIterator == nil {
+			s.republishStoreIterator = provider.NewKeyIterator()
+			if s.republishStoreIterator == nil {
+				return false
+			}
+		}
+		keys, done, err := s.republishStoreIterator.Next(serverRepublishScanLimit)
+		if err != nil {
+			_ = s.republishStoreIterator.Close()
+			s.republishStoreIterator = nil
+			return false
+		}
+		if done {
+			_ = s.republishStoreIterator.Close()
+			s.republishStoreIterator = nil
+		}
+		if len(keys) == 0 {
 			return false
 		}
 		s.republishStoreKeys = keys
-		s.republishStoreIndex = 0
+		return true
 	}
+
+	if pager, ok := s.store.(valueStoreKeyPager); ok {
+		var after []byte
+		if s.republishStoreCursorSet {
+			after = s.republishStoreCursor[:]
+		}
+		keys, done, err := pager.PageKeys(after, serverRepublishScanLimit)
+		if err != nil || len(keys) == 0 {
+			if done {
+				s.republishStoreCursorSet = false
+			}
+			return false
+		}
+		s.republishStoreKeys = keys
+		s.republishStorePageDone = done
+		return true
+	}
+
+	// Compatibility fallback for custom stores that only implement ValueStore.
+	// The built-in memory and Pebble stores always take the bounded pager path.
+	keys, err := s.storedValueKeys()
+	if err != nil || len(keys) == 0 {
+		return false
+	}
+	s.republishStoreKeys = keys
+	s.republishStorePageDone = true
 	return true
 }
 
@@ -1225,6 +1292,13 @@ func (s *Server) nextStoredRepublishValue(now int64) ([]byte, *Value) {
 	}
 	keyID := s.republishStoreKeys[s.republishStoreIndex]
 	s.republishStoreIndex++
+	if len(keyID) == len(s.republishStoreCursor) {
+		copy(s.republishStoreCursor[:], keyID)
+		s.republishStoreCursorSet = true
+	}
+	if s.republishStoreIndex >= len(s.republishStoreKeys) && s.republishStorePageDone {
+		s.republishStoreCursorSet = false
+	}
 
 	value, err := s.store.Get(keyID)
 	if err != nil || value == nil || int64(value.TTL) <= now+60 {
@@ -1266,9 +1340,13 @@ func (s *Server) cleanup() {
 	s.cleanupStore(now)
 
 	s.mx.Lock()
-	for keyID, value := range s.ourValues {
-		if value == nil || int64(value.TTL) <= now {
-			delete(s.ourValues, keyID)
+	for mapKey, item := range s.ourValues {
+		if item == nil {
+			delete(s.ourValues, mapKey)
+			continue
+		}
+		if item.value == nil || int64(item.value.TTL) <= now {
+			s.removeOwnedValueLocked(item)
 		}
 	}
 	s.mx.Unlock()
@@ -1288,8 +1366,20 @@ func (s *Server) cleanupStore(now int64) {
 		return nil
 	})
 	for _, keyID := range expiredKeys {
-		_ = s.store.Delete(keyID)
+		_ = s.deleteStoredValueIfExpired(keyID, now)
 	}
+}
+
+func (s *Server) deleteStoredValueIfExpired(keyID []byte, now int64) error {
+	keyLock := s.storeKeyLock(keyID)
+	keyLock.Lock()
+	defer keyLock.Unlock()
+
+	value, err := s.store.Get(keyID)
+	if err != nil || value == nil || int64(value.TTL) > now {
+		return err
+	}
+	return s.store.Delete(keyID)
 }
 
 func mergeValue(current, incoming *Value) (*Value, bool, error) {
@@ -1298,21 +1388,23 @@ func mergeValue(current, incoming *Value) (*Value, bool, error) {
 		if incoming.TTL <= current.TTL {
 			return current, false, nil
 		}
-		return cloneValue(incoming), true, nil
+		return incoming, true, nil
 	case UpdateRuleAnybody:
-		return cloneValue(incoming), true, nil
+		return incoming, true, nil
 	case UpdateRuleOverlayNodes:
 		data, err := mergeOverlayNodesData(current.Data, incoming.Data)
 		if err != nil {
 			return nil, false, err
 		}
-		merged := cloneValue(current)
+		// A shallow struct copy keeps the store's current value read-only while
+		// reusing its immutable fields until Put takes the ownership copy.
+		merged := *current
 		merged.Data = data
 		if incoming.TTL > merged.TTL {
 			merged.TTL = incoming.TTL
 		}
 		merged.Signature = nil
-		return merged, true, nil
+		return &merged, true, nil
 	default:
 		return nil, false, fmt.Errorf("unsupported update rule %T", current.KeyDescription.UpdateRule)
 	}
@@ -1397,18 +1489,18 @@ func unwrapPrefixedPayload(data any) (*Node, any) {
 		if len(v) == 2 {
 			switch prefix := v[0].(type) {
 			case Query:
-				return cloneNode(prefix.Node), v[1]
+				return prefix.Node, v[1]
 			case Message:
-				return cloneNode(prefix.Node), v[1]
+				return prefix.Node, v[1]
 			}
 		}
 	case []any:
 		if len(v) == 2 {
 			switch prefix := v[0].(type) {
 			case Query:
-				return cloneNode(prefix.Node), v[1]
+				return prefix.Node, v[1]
 			case Message:
-				return cloneNode(prefix.Node), v[1]
+				return prefix.Node, v[1]
 			}
 		}
 	}

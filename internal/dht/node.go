@@ -6,12 +6,12 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"fmt"
-	"github.com/xssnick/tonutils-go/adnl/keys"
 	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
 	"github.com/xssnick/tonutils-go/tl"
 )
@@ -26,11 +26,7 @@ type dhtNode struct {
 	adnlId []byte
 	client *Client
 
-	ping      int64
-	addr      string
-	serverKey ed25519.PublicKey
-	version   int32
-	node      *Node
+	ping int64
 
 	badScore int32
 
@@ -42,7 +38,17 @@ type dhtNode struct {
 	failedFrom  int64
 	pingEvery   int64
 
-	mx sync.Mutex
+	descriptor dhtNodeDescriptor
+	mx         sync.RWMutex
+}
+
+// dhtNodeDescriptor is immutable while published. A shallow copy is therefore
+// enough to get a coherent query snapshot without allocating on the hot path.
+type dhtNodeDescriptor struct {
+	addr      string
+	serverKey ed25519.PublicKey
+	version   int32
+	node      *Node
 }
 
 type dhtNodeList []*dhtNode
@@ -68,41 +74,87 @@ func (l dhtNodeList) Less(i, j int) bool {
 	return atomic.LoadInt64(&l[i].ping) < atomic.LoadInt64(&l[j].ping)
 }
 
-func (c *Client) initNode(id []byte, addr string, serverKey ed25519.PublicKey, version int32) *dhtNode {
+func (c *Client) initNode(id []byte, addr string, node *Node) *dhtNode {
+	ownedNode := cloneNode(node)
+	var serverKey ed25519.PublicKey
+	if ownedNode != nil {
+		if pub, ok := ownedNode.ID.(keys.PublicKeyED25519); ok {
+			// The descriptor key intentionally shares the immutable key owned by
+			// ownedNode. cloneNode already copied it at the ownership boundary.
+			serverKey = pub.Key
+		}
+	}
+
 	n := &dhtNode{
-		adnlId:     id,
-		addr:       addr,
-		serverKey:  serverKey,
+		adnlId:     append([]byte(nil), id...),
 		client:     c,
-		version:    version,
 		failedFrom: time.Now().UnixNano(),
 		pingEvery:  int64(_pingIntervalDefault),
+		descriptor: dhtNodeDescriptor{
+			addr:      addr,
+			serverKey: serverKey,
+			node:      ownedNode,
+		},
+	}
+	if ownedNode != nil {
+		n.descriptor.version = ownedNode.Version
 	}
 	return n
 }
 
-func (n *dhtNode) absorb(other *dhtNode) {
+func (n *dhtNode) absorb(other *dhtNode) bool {
 	if n == nil || other == nil {
-		return
+		return false
+	}
+
+	incoming := other.descriptorSnapshot()
+	if incoming.node == nil {
+		return false
 	}
 
 	n.mx.Lock()
 	defer n.mx.Unlock()
 
-	n.addr = other.addr
-	n.serverKey = append(ed25519.PublicKey(nil), other.serverKey...)
-	n.version = other.version
-	n.node = cloneNode(other.node)
+	if incoming.version <= n.descriptor.version {
+		return false
+	}
+
+	// The incoming descriptor owns immutable data, so transferring its shallow
+	// snapshot does not allocate and cannot expose mutable caller-owned memory.
+	n.descriptor = incoming
+	return true
+}
+
+func (n *dhtNode) descriptorSnapshot() dhtNodeDescriptor {
+	if n == nil {
+		return dhtNodeDescriptor{}
+	}
+
+	n.mx.RLock()
+	descriptor := n.descriptor
+	n.mx.RUnlock()
+	return descriptor
+}
+
+func (n *dhtNode) descriptorVersion() int32 {
+	return n.descriptorSnapshot().version
+}
+
+func (n *dhtNode) matchesDescriptor(addr string, version int32) bool {
+	descriptor := n.descriptorSnapshot()
+	return descriptor.addr == addr && descriptor.version == version
+}
+
+func (n *dhtNode) hasDescriptorNode() bool {
+	return n.descriptorSnapshot().node != nil
 }
 
 func (n *dhtNode) asNode() *Node {
 	if n == nil {
 		return nil
 	}
-	n.mx.Lock()
-	defer n.mx.Unlock()
 
-	return cloneNode(n.node)
+	return cloneNode(n.descriptorSnapshot().node)
 }
 
 func (n *dhtNode) findNodes(ctx context.Context, id []byte, K int32) (result []*Node, err error) {
@@ -150,7 +202,7 @@ func (n *dhtNode) getSignedAddressList(ctx context.Context) (*Node, error) {
 
 	switch r := res.(type) {
 	case Node:
-		if err = r.validate(n.version, n.clientNetworkID()); err != nil {
+		if err = r.validate(n.descriptorVersion(), n.clientNetworkID()); err != nil {
 			return nil, fmt.Errorf("untrusted signed address list response: %w", err)
 		}
 		return cloneNode(&r), nil
@@ -450,14 +502,15 @@ func (n *dhtNode) query(ctx context.Context, req, res tl.Serializable) error {
 
 	atomic.AddInt32(&n.inFlyQueries, 1)
 
-	peer, err := n.client.gateway.RegisterClient(n.addr, n.serverKey)
+	descriptor := n.descriptorSnapshot()
+	peer, err := n.client.gateway.RegisterClient(descriptor.addr, descriptor.serverKey)
 	if err != nil {
 		atomic.AddInt32(&n.inFlyQueries, -1)
 		return err
 	}
 
 	defer func() {
-		if atomic.AddInt32(&n.inFlyQueries, -1) == 0 && n.badScore > 1 {
+		if atomic.AddInt32(&n.inFlyQueries, -1) == 0 && atomic.LoadInt32(&n.badScore) > 1 {
 			peer.Reinit()
 		}
 	}()
@@ -573,10 +626,6 @@ func (n *dhtNode) updateStatus(isGood bool) {
 	if badScore <= _MaxFailCount {
 		atomic.AddInt32(&n.badScore, 1)
 	}
-}
-
-func (n *dhtNode) id() string {
-	return hex.EncodeToString(n.adnlId)
 }
 
 func affinity(x, y []byte) uint {

@@ -174,9 +174,9 @@ func (n *Node) validate(currentVersion, ourNetworkID int32) error {
 	if currentVersion != 0 && n.Version <= currentVersion {
 		return fmt.Errorf("too old version")
 	}
-	if err := n.checkSerializableFields(ourNetworkID); err != nil {
-		return err
-	}
+	// CheckSignatureWithNetworkID validates all serializable fields before
+	// verifying the signature. Doing it here as well serialized the address
+	// list twice for every discovered node.
 	return n.CheckSignatureWithNetworkID(ourNetworkID)
 }
 
@@ -304,16 +304,65 @@ func cloneAddressList(list *address.List) *address.List {
 	return address.CloneList(list)
 }
 
+func clonePublicKey(key any) any {
+	switch key := key.(type) {
+	case keys.PublicKeyED25519:
+		key.Key = append(ed25519.PublicKey(nil), key.Key...)
+		return key
+	case *keys.PublicKeyED25519:
+		if key == nil {
+			return (*keys.PublicKeyED25519)(nil)
+		}
+		cloned := *key
+		cloned.Key = append(ed25519.PublicKey(nil), key.Key...)
+		return &cloned
+	case keys.PublicKeyAES:
+		key.Key = append([]byte(nil), key.Key...)
+		return key
+	case *keys.PublicKeyAES:
+		if key == nil {
+			return (*keys.PublicKeyAES)(nil)
+		}
+		cloned := *key
+		cloned.Key = append([]byte(nil), key.Key...)
+		return &cloned
+	case keys.PublicKeyUnEnc:
+		key.Key = append([]byte(nil), key.Key...)
+		return key
+	case *keys.PublicKeyUnEnc:
+		if key == nil {
+			return (*keys.PublicKeyUnEnc)(nil)
+		}
+		cloned := *key
+		cloned.Key = append([]byte(nil), key.Key...)
+		return &cloned
+	case keys.PublicKeyOverlay:
+		key.Key = append([]byte(nil), key.Key...)
+		return key
+	case *keys.PublicKeyOverlay:
+		if key == nil {
+			return (*keys.PublicKeyOverlay)(nil)
+		}
+		cloned := *key
+		cloned.Key = append([]byte(nil), key.Key...)
+		return &cloned
+	default:
+		// Unknown implementations are rejected by validation. Preserve their
+		// dynamic value here rather than guessing how to clone them.
+		return key
+	}
+}
+
 func cloneNode(node *Node) *Node {
 	if node == nil {
 		return nil
 	}
 
 	return &Node{
-		ID:        node.ID,
+		ID:        clonePublicKey(node.ID),
 		AddrList:  cloneAddressList(node.AddrList),
 		Version:   node.Version,
-		Signature: append([]byte{}, node.Signature...),
+		Signature: append([]byte(nil), node.Signature...),
 	}
 }
 
@@ -321,7 +370,7 @@ func cloneNode(node *Node) *Node {
 // and static global config nodes.
 func BuildSignedNode(id any, list *address.List, version, networkID int32, key ed25519.PrivateKey) (*Node, error) {
 	node := &Node{
-		ID:       id,
+		ID:       clonePublicKey(id),
 		AddrList: cloneAddressList(list),
 		Version:  version,
 	}
@@ -335,7 +384,13 @@ func BuildSignedNode(id any, list *address.List, version, networkID int32, key e
 }
 
 func signNode(node *Node, networkID int32, key ed25519.PrivateKey) ([]byte, error) {
-	nodeCopy := cloneNode(node)
+	if node == nil {
+		return nil, fmt.Errorf("nil node")
+	}
+
+	// Signing only reads the descriptor, so a shallow struct copy is enough.
+	// The old cloneNode call deep-copied every address and key unnecessarily.
+	nodeCopy := *node
 	nodeCopy.Signature = nil
 
 	data, err := tl.Serialize(nodeCopy, true)

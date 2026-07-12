@@ -39,7 +39,7 @@ type dhtRoutingFiller struct {
 	cursor   int
 }
 
-func startDHTRoutingFill(ctx context.Context, server dhtRoutingFillServer, selfID []byte, cfg config.DHTConfig) {
+func startDHTRoutingFill(ctx context.Context, server dhtRoutingFillServer, selfID []byte, cfg config.DHTConfig) <-chan struct{} {
 	settings := dhtRoutingFillSettingsFromConfig(cfg)
 	filler := &dhtRoutingFiller{
 		server:   server,
@@ -57,7 +57,12 @@ func startDHTRoutingFill(ctx context.Context, server dhtRoutingFillServer, selfI
 		Dur("periodic_interval", settings.PeriodicInterval).
 		Msg("dht routing fill enabled")
 
-	go filler.run(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		filler.run(ctx)
+	}()
+	return done
 }
 
 func dhtRoutingFillSettingsFromConfig(cfg config.DHTConfig) dhtRoutingFillSettings {

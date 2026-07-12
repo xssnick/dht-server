@@ -34,6 +34,20 @@ func (b *Bucket) getNodes() dhtNodeList {
 	return nodes
 }
 
+// rangeNodes visits the current routing entries while holding a read lock. The
+// callback must not mutate the bucket or retain its slices.
+func (b *Bucket) rangeNodes(visit func(*dhtNode)) {
+	b.mx.RLock()
+	defer b.mx.RUnlock()
+
+	for _, node := range b.active {
+		visit(node)
+	}
+	for _, node := range b.backup {
+		visit(node)
+	}
+}
+
 func (b *Bucket) getActiveNodes() dhtNodeList {
 	b.mx.RLock()
 	defer b.mx.RUnlock()

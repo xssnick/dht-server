@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,12 +20,19 @@ import (
 )
 
 const (
-	storeKeySize        = 32
-	closeAsyncFlushWait = 5 * time.Second
+	storeKeySize           = 32
+	dirtyFlushBatchSize    = 4096
+	expiredDeleteBatchSize = 4096
+	defaultCloseWait       = 5 * time.Second
+	valuePrefixText        = "value:"
 )
 
-var valuePrefix = []byte("value:")
-var routingNodesKey = []byte("routing:nodes")
+var (
+	valuePrefix      = []byte(valuePrefixText)
+	routingNodesKey  = []byte("routing:nodes")
+	ErrStoreClosed   = errors.New("value store is closing")
+	ErrCloseTimedOut = errors.New("value store close timed out")
+)
 
 type storeKey [storeKeySize]byte
 
@@ -37,9 +45,15 @@ type Store struct {
 	expires      expiryHeap
 	dirtySeq     uint64
 	dirtyValues  map[storeKey]dirtyValue
+	keyIterator  *storeKeyIterator
 	writeOptions *storage.WriteOptions
 	dbDirty      atomic.Bool
+	closing      atomic.Bool
+	closeStarted atomic.Bool
 	asyncFlush   <-chan struct{}
+	closeDone    chan struct{}
+	closeErr     error
+	closeWait    time.Duration
 
 	db *storage.DB
 }
@@ -72,7 +86,13 @@ type dirtyRecord struct {
 	key     storeKey
 	value   *dht.Value
 	deleted bool
-	seq     uint64
+}
+
+type storeKeyIterator struct {
+	store     *Store
+	next      *list.Element
+	remaining int
+	closed    bool
 }
 
 type expiryHeap []*item
@@ -101,6 +121,7 @@ func (h *expiryHeap) Pop() any {
 	old := *h
 	n := len(old)
 	x := old[n-1]
+	old[n-1] = nil
 	x.heapIdx = -1
 	*h = old[:n-1]
 	return x
@@ -113,6 +134,8 @@ func Open(path string, maxKeys int, enableStorage bool) (*Store, error) {
 		order:        list.New(),
 		dirtyValues:  map[storeKey]dirtyValue{},
 		writeOptions: storage.NoSync,
+		closeDone:    make(chan struct{}),
+		closeWait:    defaultCloseWait,
 	}
 
 	if !enableStorage {
@@ -164,13 +187,71 @@ func (s *Store) Put(keyID []byte, value *dht.Value) error {
 
 	s.mx.Lock()
 	defer s.mx.Unlock()
+	if s.closing.Load() {
+		return ErrStoreClosed
+	}
 
-	evicted := s.putMemoryLocked(key, cloned)
+	evicted, wasEvicted := s.putMemoryLocked(key, cloned)
 	s.markDirtyPutLocked(key, cloned)
-	for _, evictedKey := range evicted {
-		s.markDirtyDeleteLocked(evictedKey)
+	if wasEvicted {
+		s.markDirtyDeleteLocked(evicted)
 	}
 	return nil
+}
+
+// Update applies an optimistic per-key transformation without cloning the
+// current value. The callback must treat current as read-only. If the value is
+// replaced before commit, Update retries the callback with the newer pointer.
+func (s *Store) Update(keyID []byte, update func(current *dht.Value) (*dht.Value, bool, error)) (bool, error) {
+	if update == nil {
+		return false, fmt.Errorf("nil value update")
+	}
+	key, err := makeStoreKey(keyID)
+	if err != nil {
+		return false, err
+	}
+
+	for {
+		s.mx.RLock()
+		it := s.values[key]
+		var current *dht.Value
+		if it != nil {
+			current = it.value
+		}
+		s.mx.RUnlock()
+
+		next, changed, err := update(current)
+		if err != nil {
+			return false, err
+		}
+		var owned *dht.Value
+		if changed {
+			if next == nil {
+				return false, fmt.Errorf("value update returned nil")
+			}
+			owned = cloneValue(next)
+		}
+
+		s.mx.Lock()
+		if s.closing.Load() {
+			s.mx.Unlock()
+			return false, ErrStoreClosed
+		}
+		latest := s.values[key]
+		if (latest == nil) != (it == nil) || latest != nil && latest.value != current {
+			s.mx.Unlock()
+			continue
+		}
+		if changed {
+			evicted, wasEvicted := s.putMemoryLocked(key, owned)
+			s.markDirtyPutLocked(key, owned)
+			if wasEvicted {
+				s.markDirtyDeleteLocked(evicted)
+			}
+		}
+		s.mx.Unlock()
+		return changed, nil
+	}
 }
 
 func (s *Store) Delete(keyID []byte) error {
@@ -181,6 +262,9 @@ func (s *Store) Delete(keyID []byte) error {
 
 	s.mx.Lock()
 	defer s.mx.Unlock()
+	if s.closing.Load() {
+		return ErrStoreClosed
+	}
 
 	if s.deleteMemoryLocked(key) {
 		s.markDirtyDeleteLocked(key)
@@ -227,95 +311,249 @@ func (s *Store) Keys() ([][]byte, error) {
 	offset := 0
 	for keyID := range s.values {
 		copy(raw[offset:offset+len(keyID)], keyID[:])
-		keys = append(keys, raw[offset:offset+len(keyID)])
+		keys = append(keys, raw[offset:offset+len(keyID):offset+len(keyID)])
 		offset += len(keyID)
 	}
 	return keys, nil
 }
 
-func (s *Store) DeleteExpired(now int64) error {
+// PageKeys returns a bounded page in current LRU order. after is the last key
+// returned by the previous page. If that key was deleted, pagination safely
+// restarts at the oldest key; concurrent LRU changes may therefore make a
+// best-effort traversal repeat or skip keys. Callers should restart completed
+// cycles and tolerate duplicates.
+func (s *Store) PageKeys(after []byte, limit int) ([][]byte, bool, error) {
+	if limit <= 0 {
+		return nil, false, fmt.Errorf("page key limit must be positive")
+	}
+
+	s.mx.RLock()
+	defer s.mx.RUnlock()
+
+	elem := s.order.Front()
+	if len(after) > 0 {
+		key, err := makeStoreKey(after)
+		if err != nil {
+			return nil, false, err
+		}
+		if it := s.values[key]; it != nil {
+			elem = it.elem.Next()
+		}
+	}
+
+	capacity := limit
+	if len(s.values) < capacity {
+		capacity = len(s.values)
+	}
+	keys := make([][]byte, 0, capacity)
+	raw := make([]byte, capacity*storeKeySize)
+	offset := 0
+	for elem != nil && len(keys) < limit {
+		it := elem.Value.(*item)
+		end := offset + storeKeySize
+		copy(raw[offset:end], it.key[:])
+		// Full slice capacity prevents append on one returned key from
+		// overwriting bytes belonging to the next key in the page.
+		keys = append(keys, raw[offset:end:end])
+		offset = end
+		elem = elem.Next()
+	}
+	return keys, elem == nil, nil
+}
+
+// NewKeyIterator starts a bounded walk over the current LRU. Only one iterator
+// is active at a time; creating another invalidates the previous one.
+func (s *Store) NewKeyIterator() dht.ValueStoreKeyIterator {
 	s.mx.Lock()
 	defer s.mx.Unlock()
 
-	expired := make([]storeKey, 0)
-	for len(s.expires) > 0 {
-		it := s.expires[0]
-		if it.ttl > now {
-			break
+	if s.keyIterator != nil {
+		s.keyIterator.closed = true
+	}
+	it := &storeKeyIterator{
+		store:     s,
+		next:      s.order.Front(),
+		remaining: len(s.values),
+	}
+	s.keyIterator = it
+	return it
+}
+
+func (it *storeKeyIterator) Next(limit int) ([][]byte, bool, error) {
+	if limit <= 0 {
+		return nil, false, fmt.Errorf("iterator key limit must be positive")
+	}
+
+	s := it.store
+	s.mx.Lock()
+	defer s.mx.Unlock()
+	if it.closed || s.keyIterator != it {
+		return nil, false, dht.ErrValueStoreKeyIteratorClosed
+	}
+	if s.closing.Load() {
+		return nil, false, ErrStoreClosed
+	}
+	if it.remaining == 0 || it.next == nil {
+		it.remaining = 0
+		it.next = nil
+		return nil, true, nil
+	}
+
+	count := min(limit, it.remaining)
+	keys := make([][]byte, 0, count)
+	raw := make([]byte, count*storeKeySize)
+	offset := 0
+	for it.next != nil && len(keys) < count {
+		item := it.next.Value.(*item)
+		end := offset + storeKeySize
+		copy(raw[offset:end], item.key[:])
+		keys = append(keys, raw[offset:end:end])
+		offset = end
+		it.next = it.next.Next()
+	}
+	it.remaining -= len(keys)
+	if it.remaining == 0 || it.next == nil {
+		it.remaining = 0
+		it.next = nil
+		return keys, true, nil
+	}
+	return keys, false, nil
+}
+
+func (it *storeKeyIterator) Close() error {
+	s := it.store
+	s.mx.Lock()
+	defer s.mx.Unlock()
+	if s.keyIterator == it {
+		s.keyIterator = nil
+	}
+	it.closed = true
+	it.next = nil
+	it.remaining = 0
+	return nil
+}
+
+func (s *Store) DeleteExpired(now int64) error {
+	for {
+		s.mx.Lock()
+		if s.closing.Load() {
+			s.mx.Unlock()
+			return ErrStoreClosed
 		}
 
-		heap.Pop(&s.expires)
-		expired = append(expired, it.key)
-	}
-	if len(expired) == 0 {
-		return nil
-	}
-	for _, keyID := range expired {
-		if s.deleteMemoryLocked(keyID) {
-			s.markDirtyDeleteLocked(keyID)
+		deleted := 0
+		for deleted < expiredDeleteBatchSize && len(s.expires) > 0 {
+			it := s.expires[0]
+			if it.ttl > now {
+				break
+			}
+
+			heap.Pop(&s.expires)
+			s.advanceIteratorBeforeDeleteLocked(it.elem)
+			delete(s.values, it.key)
+			s.order.Remove(it.elem)
+			s.markDirtyDeleteLocked(it.key)
+			deleted++
 		}
+		moreExpired := len(s.expires) > 0 && s.expires[0].ttl <= now
+		s.mx.Unlock()
+
+		if !moreExpired {
+			return nil
+		}
+		// Give request goroutines a scheduling point before the next bounded
+		// maintenance batch tries to reacquire the store lock.
+		runtime.Gosched()
 	}
-	return nil
 }
 
 func (s *Store) Close() error {
-	if s.db != nil {
-		if !s.flushMx.TryLock() {
-			return nil
-		}
-		defer s.flushMx.Unlock()
+	wait := s.closeWait
+	if wait <= 0 {
+		wait = defaultCloseWait
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 
-		dirty := s.dirtySnapshot()
-		if len(dirty) > 0 {
-			if err := s.writeDirty(dirty); err != nil {
-				_ = s.db.Close()
-				return err
-			}
-			s.clearFlushedDirty(dirty)
-		}
-		s.dbDirty.Store(false)
-
-		if s.asyncFlush != nil {
-			timer := time.NewTimer(closeAsyncFlushWait)
-			select {
-			case <-s.asyncFlush:
-				s.asyncFlush = nil
-				timer.Stop()
-			case <-timer.C:
-				return nil
-			}
-		}
-		if err := s.db.Flush(); err != nil {
-			_ = s.db.Close()
-			return fmt.Errorf("flush storage: %w", err)
-		}
-		if err := s.db.Close(); err != nil {
-			return fmt.Errorf("close storage: %w", err)
+	if s.closeStarted.CompareAndSwap(false, true) {
+		s.closing.Store(true)
+		if s.db == nil {
+			close(s.closeDone)
+		} else {
+			go func() {
+				s.closeErr = s.closeDB()
+				close(s.closeDone)
+			}()
 		}
 	}
-	return nil
+
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	case <-timer.C:
+		return fmt.Errorf("%w after %s", ErrCloseTimedOut, wait)
+	}
 }
 
-func (s *Store) Flush() error {
-	if s.db == nil {
+func (s *Store) closeDB() error {
+	s.flushMx.Lock()
+	defer s.flushMx.Unlock()
+
+	db := s.db
+	if db == nil {
 		return nil
 	}
 
+	var result error
+	dirty := s.detachDirtyValues()
+	if len(dirty) > 0 {
+		if _, err := s.writeDetachedDirty(dirty); err != nil {
+			s.mergeDirtyValues(dirty)
+			result = errors.Join(result, err)
+		}
+	}
+	s.dbDirty.Store(false)
+
+	// WAL is disabled, so a committed batch is not durable until Pebble flushes
+	// its memtable. Flush also joins any AsyncFlush already in progress.
+	if err := db.Flush(); err != nil {
+		result = errors.Join(result, fmt.Errorf("flush storage: %w", err))
+	}
+	s.asyncFlush = nil
+
+	if err := db.Close(); err != nil {
+		result = errors.Join(result, fmt.Errorf("close storage: %w", err))
+	}
+	s.db = nil
+	return result
+}
+
+func (s *Store) Flush() error {
 	s.flushMx.Lock()
 	defer s.flushMx.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	if s.isClosing() {
+		return ErrStoreClosed
+	}
 
 	return s.flushDirtyLocked()
 }
 
 func (s *Store) flushDirtyLocked() error {
-	dirty := s.dirtySnapshot()
 	hasWrites := s.dbDirty.Swap(false)
+	dirty := s.detachDirtyValues()
 	if len(dirty) > 0 {
-		if err := s.writeDirty(dirty); err != nil {
+		wrote, err := s.writeDetachedDirty(dirty)
+		if err != nil {
+			s.mergeDirtyValues(dirty)
+			if hasWrites || wrote {
+				s.dbDirty.Store(true)
+			}
 			return err
 		}
-		s.clearFlushedDirty(dirty)
-		hasWrites = true
+		hasWrites = hasWrites || wrote
 	}
 
 	if !hasWrites {
@@ -357,8 +595,14 @@ func (s *Store) asyncFlushInProgressLocked() bool {
 }
 
 func (s *Store) LoadRoutingNodes() ([]*dht.Node, error) {
+	s.flushMx.Lock()
+	defer s.flushMx.Unlock()
+
 	if s.db == nil {
 		return nil, nil
+	}
+	if s.isClosing() {
+		return nil, ErrStoreClosed
 	}
 
 	data, closer, err := s.db.Get(routingNodesKey)
@@ -372,14 +616,26 @@ func (s *Store) LoadRoutingNodes() ([]*dht.Node, error) {
 
 	var nodes dht.NodesList
 	if _, err = tl.Parse(&nodes, data, true); err != nil {
-		return nil, fmt.Errorf("parse stored dht peers: %w", err)
+		// Routing peers are a rebuildable cache. A corrupt payload must not
+		// prevent the service from starting; remove it so the next startup does
+		// not parse the same bad data again. Actual Pebble write failures still
+		// surface to the caller.
+		if deleteErr := s.deleteCacheKey(routingNodesKey); deleteErr != nil {
+			return nil, fmt.Errorf("delete corrupt stored dht peers after parse error %v: %w", err, deleteErr)
+		}
+		return nil, nil
 	}
 	return nodes.List, nil
 }
 
 func (s *Store) StoreRoutingNodes(nodes []*dht.Node) error {
+	s.flushMx.Lock()
+	defer s.flushMx.Unlock()
 	if s.db == nil {
 		return nil
+	}
+	if s.isClosing() {
+		return ErrStoreClosed
 	}
 
 	data, err := tl.Serialize(dht.NodesList{List: nodes}, true)
@@ -399,34 +655,62 @@ func (s *Store) Len() int {
 	return len(s.values)
 }
 
-func (s *Store) dirtySnapshot() []dirtyRecord {
-	s.mx.RLock()
-	defer s.mx.RUnlock()
+func (s *Store) isClosing() bool {
+	return s.closing.Load()
+}
 
+func (s *Store) detachDirtyValues() map[storeKey]dirtyValue {
+	s.mx.Lock()
+	defer s.mx.Unlock()
 	if len(s.dirtyValues) == 0 {
 		return nil
 	}
-
-	dirty := make([]dirtyRecord, 0, len(s.dirtyValues))
-	for key, value := range s.dirtyValues {
-		dirty = append(dirty, dirtyRecord{
-			key:     key,
-			value:   value.value,
-			deleted: value.deleted,
-			seq:     value.seq,
-		})
-	}
+	dirty := s.dirtyValues
+	s.dirtyValues = make(map[storeKey]dirtyValue)
 	return dirty
 }
 
-func (s *Store) writeDirty(dirty []dirtyRecord) error {
+func (s *Store) writeDetachedDirty(dirty map[storeKey]dirtyValue) (bool, error) {
+	if len(dirty) == 0 {
+		return false, nil
+	}
+
+	records := make([]dirtyRecord, 0, min(len(dirty), dirtyFlushBatchSize))
+	wrote := false
+	for len(dirty) > 0 {
+		records = records[:0]
+		for key, value := range dirty {
+			records = append(records, dirtyRecord{
+				key:     key,
+				value:   value.value,
+				deleted: value.deleted,
+			})
+			if len(records) == dirtyFlushBatchSize {
+				break
+			}
+		}
+
+		if err := s.writeDirtyBatch(records); err != nil {
+			return wrote, err
+		}
+		wrote = true
+		for _, record := range records {
+			delete(dirty, record.key)
+		}
+	}
+	return wrote, nil
+}
+
+func (s *Store) writeDirtyBatch(dirty []dirtyRecord) error {
 	batch := s.db.NewBatch()
 	defer batch.Close()
 
+	var key [len(valuePrefixText) + storeKeySize]byte
+	copy(key[:], valuePrefixText)
 	for _, item := range dirty {
-		key := dbKey(item.key)
+		copy(key[len(valuePrefixText):], item.key[:])
 		if item.deleted {
-			if err := batch.Delete(key, nil); err != nil {
+			if err := batch.Delete(key[:], nil); err != nil {
 				return fmt.Errorf("stage stored value delete: %w", err)
 			}
 			continue
@@ -436,7 +720,7 @@ func (s *Store) writeDirty(dirty []dirtyRecord) error {
 		if err != nil {
 			return fmt.Errorf("serialize dht value: %w", err)
 		}
-		if err = batch.Set(key, data, nil); err != nil {
+		if err = batch.Set(key[:], data, nil); err != nil {
 			return fmt.Errorf("stage stored value: %w", err)
 		}
 	}
@@ -447,14 +731,17 @@ func (s *Store) writeDirty(dirty []dirtyRecord) error {
 	return nil
 }
 
-func (s *Store) clearFlushedDirty(dirty []dirtyRecord) {
+func (s *Store) mergeDirtyValues(dirty map[storeKey]dirtyValue) {
+	if len(dirty) == 0 {
+		return
+	}
 	s.mx.Lock()
 	defer s.mx.Unlock()
 
-	for _, item := range dirty {
-		current, ok := s.dirtyValues[item.key]
-		if ok && current.seq == item.seq {
-			delete(s.dirtyValues, item.key)
+	for key, value := range dirty {
+		current, ok := s.dirtyValues[key]
+		if !ok || current.seq < value.seq {
+			s.dirtyValues[key] = value
 		}
 	}
 }
@@ -471,22 +758,33 @@ func (s *Store) loadFromDB() error {
 
 	now := time.Now().Unix()
 	for iter.First(); iter.Valid(); iter.Next() {
-		keyID, err := parseDBKey(iter.Key())
+		rawKey := iter.Key()
+		keyID, err := parseDBKey(rawKey)
 		if err != nil {
+			if deleteErr := s.deleteCacheKey(rawKey); deleteErr != nil {
+				return fmt.Errorf("delete corrupt stored value key: %w", deleteErr)
+			}
 			continue
 		}
 
 		var value dht.Value
 		if _, err = tl.Parse(&value, iter.Value(), true); err != nil {
-			return fmt.Errorf("parse stored value %s: %w", hex.EncodeToString(keyID[:]), err)
-		}
-		if int64(value.TTL) <= now {
-			_ = s.db.Delete(dbKey(keyID), storage.NoSync)
+			if deleteErr := s.deleteCacheKey(rawKey); deleteErr != nil {
+				return fmt.Errorf("delete corrupt stored value %s after parse error %v: %w", hex.EncodeToString(keyID[:]), err, deleteErr)
+			}
 			continue
 		}
-		evicted := s.putMemoryLocked(keyID, &value)
-		for _, key := range evicted {
-			_ = s.db.Delete(dbKey(key), storage.NoSync)
+		if int64(value.TTL) <= now {
+			if err = s.deleteCacheKey(rawKey); err != nil {
+				return fmt.Errorf("delete expired stored value %s: %w", hex.EncodeToString(keyID[:]), err)
+			}
+			continue
+		}
+		evicted, wasEvicted := s.putMemoryLocked(keyID, &value)
+		if wasEvicted {
+			if err = s.deleteCacheKey(dbKey(evicted)); err != nil {
+				return fmt.Errorf("delete evicted stored value %s: %w", hex.EncodeToString(evicted[:]), err)
+			}
 		}
 	}
 	if err = iter.Error(); err != nil {
@@ -495,13 +793,23 @@ func (s *Store) loadFromDB() error {
 	return nil
 }
 
-func (s *Store) putMemoryLocked(key storeKey, value *dht.Value) []storeKey {
+func (s *Store) deleteCacheKey(key []byte) error {
+	if err := s.db.Delete(key, s.writeOptions); err != nil {
+		return err
+	}
+	s.dbDirty.Store(true)
+	return nil
+}
+
+func (s *Store) putMemoryLocked(key storeKey, value *dht.Value) (storeKey, bool) {
 	if it := s.values[key]; it != nil {
 		it.value = value
 		it.ttl = int64(value.TTL)
 		heap.Fix(&s.expires, it.heapIdx)
+		movedNext := s.advanceIteratorBeforeMoveLocked(it.elem)
 		s.order.MoveToBack(it.elem)
-		return nil
+		s.restoreIteratorAfterMoveLocked(it.elem, movedNext)
+		return storeKey{}, false
 	}
 
 	it := &item{
@@ -514,19 +822,15 @@ func (s *Store) putMemoryLocked(key storeKey, value *dht.Value) []storeKey {
 	s.values[key] = it
 	heap.Push(&s.expires, it)
 
-	var evicted []storeKey
-	if s.maxKeys > 0 {
-		for len(s.values) > s.maxKeys {
-			oldest := s.order.Front()
-			if oldest == nil {
-				break
-			}
+	if s.maxKeys > 0 && len(s.values) > s.maxKeys {
+		oldest := s.order.Front()
+		if oldest != nil {
 			oldestKey := oldest.Value.(*item).key
 			s.deleteMemoryLocked(oldestKey)
-			evicted = append(evicted, oldestKey)
+			return oldestKey, true
 		}
 	}
-	return evicted
+	return storeKey{}, false
 }
 
 func (s *Store) deleteMemoryLocked(key storeKey) bool {
@@ -534,12 +838,41 @@ func (s *Store) deleteMemoryLocked(key storeKey) bool {
 	if it == nil {
 		return false
 	}
+	s.advanceIteratorBeforeDeleteLocked(it.elem)
 	delete(s.values, key)
 	if it.heapIdx >= 0 {
 		heap.Remove(&s.expires, it.heapIdx)
 	}
 	s.order.Remove(it.elem)
 	return true
+}
+
+func (s *Store) advanceIteratorBeforeDeleteLocked(elem *list.Element) {
+	it := s.keyIterator
+	if it == nil || it.closed || it.next != elem {
+		return
+	}
+	it.next = elem.Next()
+	if it.remaining > 0 {
+		it.remaining--
+	}
+}
+
+func (s *Store) advanceIteratorBeforeMoveLocked(elem *list.Element) bool {
+	it := s.keyIterator
+	if it == nil || it.closed || it.next != elem {
+		return false
+	}
+	it.next = elem.Next()
+	return true
+}
+
+func (s *Store) restoreIteratorAfterMoveLocked(elem *list.Element, movedNext bool) {
+	it := s.keyIterator
+	if !movedNext || it == nil || it.closed || it.remaining == 0 || it.next != nil {
+		return
+	}
+	it.next = elem
 }
 
 func (s *Store) markDirtyPutLocked(key storeKey, value *dht.Value) {

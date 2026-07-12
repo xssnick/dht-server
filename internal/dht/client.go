@@ -1,12 +1,11 @@
 package dht
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
-	"github.com/xssnick/tonutils-go/adnl/keys"
-	"github.com/xssnick/tonutils-go/liteclient"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -14,7 +13,9 @@ import (
 
 	"github.com/xssnick/tonutils-go/adnl"
 	"github.com/xssnick/tonutils-go/adnl/address"
+	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
+	"github.com/xssnick/tonutils-go/liteclient"
 	"github.com/xssnick/tonutils-go/tl"
 )
 
@@ -22,6 +23,7 @@ const (
 	queryTimeout           = 3000 * time.Millisecond
 	lookupHedgeDelay       = 300 * time.Millisecond
 	retryableQueryAttempts = 2
+	maxCrawlQueries        = 4096
 )
 
 type ADNL interface {
@@ -217,6 +219,17 @@ func (c *Client) addNode(node *Node) (_ *dhtNode, err error) {
 }
 
 func (c *Client) addNodeWithStatus(node *Node, setActive bool) (_ *dhtNode, err error) {
+	return c.addNodeChecked(node, setActive, false)
+}
+
+// addValidatedNode accepts only descriptors that came from findNodes/findValue,
+// where filterValidNodes already verified the network-aware signature. It keeps
+// the version check below but avoids repeating the expensive signature work.
+func (c *Client) addValidatedNode(node *Node) (_ *dhtNode, err error) {
+	return c.addNodeChecked(node, false, true)
+}
+
+func (c *Client) addNodeChecked(node *Node, setActive, signatureValidated bool) (_ *dhtNode, err error) {
 	if node == nil {
 		return nil, fmt.Errorf("nil node")
 	}
@@ -242,10 +255,16 @@ func (c *Client) addNodeWithStatus(node *Node, setActive bool) (_ *dhtNode, err 
 
 	var currentVersion int32
 	if existing := bucket.findNode(kid); existing != nil {
-		currentVersion = existing.version
+		currentVersion = existing.descriptorVersion()
 	}
-	if err := node.validate(currentVersion, c.networkID); err != nil {
-		return nil, err
+	if signatureValidated {
+		if currentVersion != 0 && node.Version <= currentVersion {
+			return nil, fmt.Errorf("too old version")
+		}
+	} else {
+		if err := node.validate(currentVersion, c.networkID); err != nil {
+			return nil, err
+		}
 	}
 
 	addresses := node.AddrList.Addresses
@@ -260,14 +279,13 @@ func (c *Client) addNodeWithStatus(node *Node, setActive bool) (_ *dhtNode, err 
 	}
 
 	if hf := bucket.findNode(kid); hf != nil {
-		if hf.addr == addr && hf.version == node.Version {
+		if hf.matchesDescriptor(addr, node.Version) {
 			return nil, fmt.Errorf("node already exists")
 		}
 		// updated address otherwise
 	}
 
-	kNode := c.initNode(kid, addr, pub.Key, node.Version)
-	kNode.node = cloneNode(node)
+	kNode := c.initNode(kid, addr, node)
 
 	return bucket.addNode(kNode, setActive), nil
 }
@@ -282,13 +300,81 @@ func (c *Client) markNodeReady(node *dhtNode) {
 	c.buckets[affinity].addNode(node, true)
 }
 
+// markExistingNodeReadyIfMatches promotes only a descriptor that was already
+// accepted into the routing table. Holding the bucket lock across the match
+// and promotion makes the fast path atomic with descriptor replacement.
+func (c *Client) markExistingNodeReadyIfMatches(id []byte, addr string, version int32) bool {
+	if len(id) != ed25519.PublicKeySize || len(c.selfID) != ed25519.PublicKeySize {
+		return false
+	}
+
+	affinity := affinity(id, c.selfID)
+	if affinity >= uint(len(c.buckets)) {
+		return false
+	}
+	bucket := c.buckets[affinity]
+	if bucket == nil {
+		return false
+	}
+
+	// Authenticated queries overwhelmingly come from already-active nodes. A
+	// shared bucket lock keeps that path parallel while still making the
+	// descriptor match atomic with routing-table replacement.
+	bucket.mx.RLock()
+	if node, _ := findNodeInList(bucket.active, id); node != nil {
+		descriptor := node.descriptorSnapshot()
+		matched := descriptor.node != nil && descriptor.addr == addr && descriptor.version == version
+		if matched {
+			node.markPingSuccess()
+		}
+		bucket.mx.RUnlock()
+		return matched
+	}
+	bucket.mx.RUnlock()
+
+	// A backup promotion mutates the bucket slices. Recheck after acquiring the
+	// write lock because maintenance may have promoted it in the meantime.
+	bucket.mx.Lock()
+	defer bucket.mx.Unlock()
+
+	if node, _ := findNodeInList(bucket.active, id); node != nil {
+		descriptor := node.descriptorSnapshot()
+		if descriptor.node == nil || descriptor.addr != addr || descriptor.version != version {
+			return false
+		}
+		node.markPingSuccess()
+		return true
+	}
+
+	if node, idx := findNodeInList(bucket.backup, id); node != nil {
+		descriptor := node.descriptorSnapshot()
+		if descriptor.node == nil || descriptor.addr != addr || descriptor.version != version {
+			return false
+		}
+		node.markPingSuccess()
+		if len(bucket.active) < bucket.k {
+			bucket.promoteBackupLocked(idx)
+			bucket.sortLocked()
+		}
+		return true
+	}
+
+	return false
+}
+
 // FindNodes searches the DHT for nodes closest to keyID.
 func (c *Client) FindNodes(ctx context.Context, keyID []byte) []*Node {
+	if len(keyID) != len(nearestNodeID{}) {
+		return nil
+	}
 	return exportDHTNodes(c.collectNearestNodes(ctx, keyID))
 }
 
 // CrawlNodes searches near keyID and continues querying discovered nodes up to maxQueries.
 func (c *Client) CrawlNodes(ctx context.Context, keyID []byte, maxQueries int) []*Node {
+	if len(keyID) != len(nearestNodeID{}) {
+		return nil
+	}
 	return exportDHTNodes(c.crawlNearestNodes(ctx, keyID, maxQueries))
 }
 
@@ -508,6 +594,8 @@ func (c *Client) collectNearestNodes(ctx context.Context, keyId []byte) []*dhtNo
 func (c *Client) crawlNearestNodes(ctx context.Context, keyId []byte, maxQueries int) []*dhtNode {
 	if maxQueries <= 0 {
 		maxQueries = c.k
+	} else if maxQueries > maxCrawlQueries {
+		maxQueries = maxCrawlQueries
 	}
 
 	maxPending := maxQueries * 2
@@ -518,6 +606,10 @@ func (c *Client) crawlNearestNodes(ctx context.Context, keyId []byte, maxQueries
 }
 
 func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimit, maxPending, queryLimit int, returnWhenNearestComplete bool) []*dhtNode {
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	baseActive := c.a
 	if baseActive <= 0 {
 		baseActive = 1
@@ -532,7 +624,7 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 		maxActive = activeLimit
 	}
 
-	attempts := map[string]int{}
+	attempts := make(map[nearestNodeID]uint8, maxPending)
 	search := newNearestNodeSearch(keyId, resultLimit, maxPending)
 	c.seedNearestNodeSearch(search)
 
@@ -540,11 +632,15 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 		node    *dhtNode
 		nodes   []*Node
 		err     error
-		attempt int
+		attempt uint8
 	}
 
 	searchCtx, stopSearch := context.WithCancel(ctx)
-	defer stopSearch()
+	var queryWorkers sync.WaitGroup
+	defer func() {
+		stopSearch()
+		queryWorkers.Wait()
+	}()
 
 	result := make(chan queryResult, maxActive)
 	active := 0
@@ -561,7 +657,11 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 				break
 			}
 
-			nodeID := string(node.adnlId)
+			nodeID, ok := nearestNodeIDOf(node)
+			if !ok {
+				search.Finish(node, false)
+				continue
+			}
 			if attempts[nodeID] >= retryableQueryAttempts {
 				search.Finish(node, false)
 				continue
@@ -570,17 +670,19 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 			attempt := attempts[nodeID]
 			active++
 			queries++
+			queryNode := node
+			queryAttempt := attempt
 
-			go func(n *dhtNode) {
+			queryWorkers.Go(func() {
 				ctxQuery, cancel := context.WithTimeout(searchCtx, queryTimeout)
 				defer cancel()
 
-				nodes, err := n.findNodes(ctxQuery, keyId, int32(c.k))
+				nodes, err := queryNode.findNodes(ctxQuery, keyId, int32(c.k))
 				select {
-				case result <- queryResult{node: n, nodes: nodes, err: err, attempt: attempt}:
+				case result <- queryResult{node: queryNode, nodes: nodes, err: err, attempt: queryAttempt}:
 				case <-searchCtx.Done():
 				}
-			}(node)
+			})
 		}
 	}
 
@@ -629,15 +731,16 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 			active--
 
 			if res.err != nil {
-				search.Finish(res.node, false)
 				if errors.Is(res.err, context.DeadlineExceeded) && res.attempt < retryableQueryAttempts {
 					search.Retry(res.node)
+				} else {
+					search.Finish(res.node, false)
 				}
 			} else {
 				search.Finish(res.node, true)
 				c.markNodeReady(res.node)
 				for _, newN := range res.nodes {
-					if an, err := c.addNode(newN); err == nil {
+					if an, err := c.addValidatedNode(newN); err == nil {
 						search.Add(an)
 					}
 				}
@@ -658,24 +761,14 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 }
 
 func (c *Client) seedNearestNodeSearch(search *nearestNodeSearch) {
-	var badNodes []*dhtNode
-
+	seed := newNearestNodeSeed(search.keyID, search.maxPending)
+	consider := func(node *dhtNode) {
+		seed.Consider(node)
+	}
 	for i := 255; i >= 0; i-- {
-		for _, node := range c.buckets[i].getNodes() {
-			if node == nil {
-				continue
-			}
-			if atomic.LoadInt32(&node.badScore) == 0 {
-				search.Add(node)
-				continue
-			}
-			badNodes = append(badNodes, node)
-		}
+		c.buckets[i].rangeNodes(consider)
 	}
-
-	for _, node := range badNodes {
-		search.Add(node)
-	}
+	search.addSeed(seed.Sorted())
 }
 
 type nearestNodeState uint8
@@ -687,19 +780,24 @@ const (
 )
 
 type nearestNodeItem struct {
-	id     string
+	id     nearestNodeID
 	node   *dhtNode
 	state  nearestNodeState
 	retry  bool
 	result bool
 }
 
+type nearestNodeID [32]byte
+
 type nearestNodeSearch struct {
 	keyID      []byte
 	k          int
 	maxPending int
 	items      []*nearestNodeItem
-	byID       map[string]*nearestNodeItem
+	itemArena  []nearestNodeItem
+	nextArena  int
+	known      map[nearestNodeID]struct{}
+	byID       map[nearestNodeID]*nearestNodeItem
 	results    []*nearestNodeItem
 }
 
@@ -711,30 +809,62 @@ func newNearestNodeSearch(keyID []byte, k, maxPending int) *nearestNodeSearch {
 		keyID:      keyID,
 		k:          k,
 		maxPending: maxPending,
-		byID:       map[string]*nearestNodeItem{},
+		items:      make([]*nearestNodeItem, 0, maxPending),
+		itemArena:  make([]nearestNodeItem, maxPending),
+		known:      make(map[nearestNodeID]struct{}, maxPending),
+		byID:       make(map[nearestNodeID]*nearestNodeItem, maxPending),
+		results:    make([]*nearestNodeItem, 0, k),
 	}
 }
 
 func (s *nearestNodeSearch) Add(node *dhtNode) bool {
-	if node == nil {
+	id, ok := nearestNodeIDOf(node)
+	if !ok {
+		return false
+	}
+	if _, ok := s.known[id]; ok {
 		return false
 	}
 
-	id := node.id()
-	if _, ok := s.byID[id]; ok {
-		return false
-	}
-
-	item := &nearestNodeItem{
-		id:    id,
-		node:  node,
-		state: nearestNodePending,
-	}
-	s.items = append(s.items, item)
+	item := s.newItem(id, node)
+	s.known[id] = struct{}{}
 	s.byID[id] = item
-	s.sortItems()
+	s.insertItem(item)
 	s.trimPending()
 	return true
+}
+
+// addSeed installs the already bounded and sorted initial candidate set. Routing
+// table entries are unique by ADNL ID, so candidates rejected by the seed heap
+// do not need to occupy the per-query duplicate map.
+func (s *nearestNodeSearch) addSeed(nodes []*dhtNode) {
+	for _, node := range nodes {
+		id, ok := nearestNodeIDOf(node)
+		if !ok {
+			continue
+		}
+		if _, exists := s.known[id]; exists {
+			continue
+		}
+		item := s.newItem(id, node)
+		s.known[id] = struct{}{}
+		s.byID[id] = item
+		s.items = append(s.items, item)
+	}
+}
+
+func (s *nearestNodeSearch) newItem(id nearestNodeID, node *dhtNode) *nearestNodeItem {
+	var item *nearestNodeItem
+	if s.nextArena < len(s.itemArena) {
+		item = &s.itemArena[s.nextArena]
+		s.nextArena++
+	} else {
+		// Discovered nodes can outlive or exceed the bounded seed arena while
+		// requests are in flight. Allocate only for that incremental case.
+		item = &nearestNodeItem{}
+	}
+	*item = nearestNodeItem{id: id, node: node, state: nearestNodePending}
+	return item
 }
 
 func (s *nearestNodeSearch) Next() *dhtNode {
@@ -769,7 +899,6 @@ func (s *nearestNodeSearch) Retry(node *dhtNode) {
 	}
 	item.state = nearestNodePending
 	item.retry = true
-	s.sortItems()
 	s.trimPending()
 }
 
@@ -778,15 +907,21 @@ func (s *nearestNodeSearch) Finish(node *dhtNode, success bool) {
 	if item == nil {
 		return
 	}
+	s.removeItem(item)
 	item.state = nearestNodeDone
-	if !success || item.result {
+	if !success || item.result || s.k <= 0 {
 		return
 	}
 
 	item.result = true
-	s.results = append(s.results, item)
-	s.sortResults()
+	index := sort.Search(len(s.results), func(i int) bool {
+		return nearestNodeItemLess(s.keyID, item, s.results[i])
+	})
+	s.results = append(s.results, nil)
+	copy(s.results[index+1:], s.results[index:])
+	s.results[index] = item
 	if len(s.results) > s.k {
+		s.results[len(s.results)-1] = nil
 		s.results = s.results[:s.k]
 	}
 }
@@ -812,10 +947,9 @@ func (s *nearestNodeSearch) CanReturn() bool {
 	}
 
 	for _, item := range s.items {
-		if item.state != nearestNodePending {
-			continue
+		if item.state == nearestNodePending || item.state == nearestNodeInFlight {
+			return !xorDistanceLess(s.keyID, item.node.adnlId, worst.node.adnlId)
 		}
-		return !xorDistanceLess(s.keyID, item.node.adnlId, worst.node.adnlId)
 	}
 	return true
 }
@@ -824,7 +958,11 @@ func (s *nearestNodeSearch) item(node *dhtNode) *nearestNodeItem {
 	if node == nil {
 		return nil
 	}
-	return s.byID[node.id()]
+	id, ok := nearestNodeIDOf(node)
+	if !ok {
+		return nil
+	}
+	return s.byID[id]
 }
 
 func (s *nearestNodeSearch) worstResult() *nearestNodeItem {
@@ -834,45 +972,163 @@ func (s *nearestNodeSearch) worstResult() *nearestNodeItem {
 	return s.results[len(s.results)-1]
 }
 
-func (s *nearestNodeSearch) sortItems() {
-	sortNearestNodeItems(s.keyID, s.items)
-}
-
-func (s *nearestNodeSearch) sortResults() {
-	sortNearestNodeItems(s.keyID, s.results)
-}
-
 func (s *nearestNodeSearch) trimPending() {
 	pending := 0
 	for _, item := range s.items {
-		if item.state != nearestNodePending {
-			continue
+		if item.state == nearestNodePending {
+			pending++
 		}
-		pending++
-		if pending > s.maxPending {
-			item.state = nearestNodeDone
+	}
+	for i := len(s.items) - 1; i >= 0 && pending > s.maxPending; i-- {
+		if s.items[i].state == nearestNodePending {
+			s.dropItemAt(i)
+			pending--
 		}
 	}
 }
 
-func sortNearestNodeItems(keyID []byte, items []*nearestNodeItem) {
-	sort.Slice(items, func(i, j int) bool {
-		left := items[i]
-		right := items[j]
-		if left == nil || left.node == nil {
-			return false
-		}
-		if right == nil || right.node == nil {
-			return true
-		}
-		if xorDistanceLess(keyID, left.node.adnlId, right.node.adnlId) {
-			return true
-		}
-		if xorDistanceLess(keyID, right.node.adnlId, left.node.adnlId) {
-			return false
-		}
-		return left.id < right.id
+func (s *nearestNodeSearch) insertItem(item *nearestNodeItem) {
+	index := sort.Search(len(s.items), func(i int) bool {
+		return nearestNodeItemLess(s.keyID, item, s.items[i])
 	})
+	s.items = append(s.items, nil)
+	copy(s.items[index+1:], s.items[index:])
+	s.items[index] = item
+}
+
+func (s *nearestNodeSearch) removeItem(item *nearestNodeItem) {
+	for i, candidate := range s.items {
+		if candidate == item {
+			s.dropItemAt(i)
+			return
+		}
+	}
+}
+
+func (s *nearestNodeSearch) dropItemAt(index int) {
+	item := s.items[index]
+	delete(s.byID, item.id)
+	copy(s.items[index:], s.items[index+1:])
+	s.items[len(s.items)-1] = nil
+	s.items = s.items[:len(s.items)-1]
+}
+
+func nearestNodeIDOf(node *dhtNode) (nearestNodeID, bool) {
+	var id nearestNodeID
+	if node == nil || len(node.adnlId) != len(id) {
+		return id, false
+	}
+	copy(id[:], node.adnlId)
+	return id, true
+}
+
+func nearestNodeItemLess(keyID []byte, left, right *nearestNodeItem) bool {
+	if left == nil || left.node == nil {
+		return false
+	}
+	if right == nil || right.node == nil {
+		return true
+	}
+	if xorDistanceLess(keyID, left.node.adnlId, right.node.adnlId) {
+		return true
+	}
+	if xorDistanceLess(keyID, right.node.adnlId, left.node.adnlId) {
+		return false
+	}
+	return bytes.Compare(left.id[:], right.id[:]) < 0
+}
+
+// nearestNodeSeed is a bounded max-heap. Its root is the farthest retained
+// candidate, so scanning the complete routing table costs O(R log P) while
+// memory remains O(P), where P is maxPending.
+type nearestNodeSeed struct {
+	keyID []byte
+	limit int
+	nodes []*dhtNode
+}
+
+func newNearestNodeSeed(keyID []byte, limit int) *nearestNodeSeed {
+	if limit < 0 {
+		limit = 0
+	}
+	return &nearestNodeSeed{
+		keyID: keyID,
+		limit: limit,
+		nodes: make([]*dhtNode, 0, limit),
+	}
+}
+
+func (s *nearestNodeSeed) Consider(node *dhtNode) {
+	if node == nil || len(node.adnlId) != len(nearestNodeID{}) || s.limit == 0 {
+		return
+	}
+	if len(s.nodes) < s.limit {
+		s.nodes = append(s.nodes, node)
+		s.siftUp(len(s.nodes) - 1)
+		return
+	}
+	if !nearestNodeLess(s.keyID, node, s.nodes[0]) {
+		return
+	}
+	s.nodes[0] = node
+	s.siftDown(0)
+}
+
+func (s *nearestNodeSeed) Sorted() []*dhtNode {
+	sort.Slice(s.nodes, func(i, j int) bool {
+		return nearestNodeLess(s.keyID, s.nodes[i], s.nodes[j])
+	})
+	return s.nodes
+}
+
+func (s *nearestNodeSeed) siftUp(index int) {
+	for index > 0 {
+		parent := (index - 1) / 2
+		if !s.farther(index, parent) {
+			return
+		}
+		s.nodes[index], s.nodes[parent] = s.nodes[parent], s.nodes[index]
+		index = parent
+	}
+}
+
+func (s *nearestNodeSeed) siftDown(index int) {
+	for {
+		left := index*2 + 1
+		if left >= len(s.nodes) {
+			return
+		}
+		farthest := left
+		right := left + 1
+		if right < len(s.nodes) && s.farther(right, left) {
+			farthest = right
+		}
+		if !s.farther(farthest, index) {
+			return
+		}
+		s.nodes[index], s.nodes[farthest] = s.nodes[farthest], s.nodes[index]
+		index = farthest
+	}
+}
+
+func (s *nearestNodeSeed) farther(left, right int) bool {
+	return nearestNodeLess(s.keyID, s.nodes[right], s.nodes[left])
+}
+
+func nearestNodeLess(keyID []byte, left, right *dhtNode) bool {
+	if left == nil {
+		return false
+	}
+	if right == nil {
+		return true
+	}
+	if xorDistanceLess(keyID, left.adnlId, right.adnlId) {
+		return true
+	}
+	if xorDistanceLess(keyID, right.adnlId, left.adnlId) {
+		return false
+	}
+	return bytes.Compare(left.adnlId, right.adnlId) < 0
 }
 
 func buildStoreValue(
@@ -950,6 +1206,10 @@ type foundResult struct {
 
 // FindValue attempts to retrieve a value from the DHT based on the given key.
 func (c *Client) FindValue(ctx context.Context, key *Key, continuation ...*Continuation) (*Value, *Continuation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
 	id, keyErr := tl.Hash(key)
 	if keyErr != nil {
 		return nil, nil, keyErr
@@ -965,48 +1225,60 @@ func (c *Client) FindValue(ctx context.Context, key *Key, continuation ...*Conti
 	}
 
 	threadCtx, stopThreads := context.WithCancel(ctx)
-	defer stopThreads()
-
-	threads := c.a
-	result := make(chan *foundResult, threads)
-	attempts := map[string]int{}
+	threads := max(1, c.a)
+	result := make(chan foundResult, 1)
+	attempts := make(map[nearestNodeID]uint8, threads)
 
 	cond := sync.NewCond(&sync.Mutex{})
 	waitingThreads := 0
 	stopped := false
+	var workers sync.WaitGroup
+
+	stopWorkers := func() {
+		stopThreads()
+		cond.L.Lock()
+		stopped = true
+		cond.Broadcast()
+		cond.L.Unlock()
+		workers.Wait()
+	}
+	defer stopWorkers()
 
 	launchWorker := func() {
 		for {
-			select {
-			case <-threadCtx.Done():
-				return
-			default:
-			}
-
-			var node *dhtNode
 			cond.L.Lock()
-			node, _ = plist.Get()
-			for node == nil {
-				waitingThreads++
-				if waitingThreads == threads {
-					stopped = true
-					cond.Broadcast()
-					cond.L.Unlock()
-					result <- nil
-					return
-				}
-
-				cond.Wait()
+			var node *dhtNode
+			for {
 				if stopped {
 					cond.L.Unlock()
 					return
 				}
 				node, _ = plist.Get()
+				if node != nil {
+					break
+				}
+
+				waitingThreads++
+				if waitingThreads == threads {
+					stopped = true
+					cond.Broadcast()
+					cond.L.Unlock()
+					select {
+					case result <- foundResult{}:
+					case <-threadCtx.Done():
+					}
+					return
+				}
+
+				cond.Wait()
 				waitingThreads--
 			}
 			cond.L.Unlock()
 
-			nodeID := node.id()
+			nodeID, ok := nearestNodeIDOf(node)
+			if !ok {
+				continue
+			}
 			cond.L.Lock()
 			attempts[nodeID]++
 			attempt := attempts[nodeID]
@@ -1017,9 +1289,11 @@ func (c *Client) FindValue(ctx context.Context, key *Key, continuation ...*Conti
 			cancel()
 			if err != nil {
 				if errors.Is(err, context.DeadlineExceeded) && attempt < retryableQueryAttempts {
-					cond.L.Lock()
 					plist.MarkUsed(node, false)
-					cond.Broadcast()
+					cond.L.Lock()
+					if !stopped {
+						cond.Broadcast()
+					}
 					cond.L.Unlock()
 				}
 				continue
@@ -1028,27 +1302,36 @@ func (c *Client) FindValue(ctx context.Context, key *Key, continuation ...*Conti
 
 			switch v := val.(type) {
 			case *Value:
+				shouldSend := false
 				cond.L.Lock()
 				if !stopped {
 					stopped = true
+					shouldSend = true
 					cond.Broadcast()
 				}
 				cond.L.Unlock()
-				result <- &foundResult{value: v, node: node}
+				if shouldSend {
+					select {
+					case result <- foundResult{value: v, node: node}:
+					case <-threadCtx.Done():
+					}
+				}
 				return
 			case []*Node:
 				added := false
-				cond.L.Lock()
 				for _, n := range v {
-					if newNode, err := c.addNode(n); err == nil {
-						plist.Add(newNode)
-						added = true
+					if newNode, err := c.addValidatedNode(n); err == nil {
+						added = plist.Add(newNode) || added
 					}
 				}
+				if !added && attempt < retryableQueryAttempts {
+					plist.MarkUsed(node, false)
+				}
+
+				cond.L.Lock()
 				if added {
 					cond.Broadcast()
-				} else if attempt < retryableQueryAttempts {
-					plist.MarkUsed(node, false)
+				} else if attempt < retryableQueryAttempts && !stopped {
 					cond.Broadcast()
 				}
 				cond.L.Unlock()
@@ -1057,7 +1340,7 @@ func (c *Client) FindValue(ctx context.Context, key *Key, continuation ...*Conti
 	}
 
 	for i := 0; i < threads; i++ {
-		go launchWorker()
+		workers.Go(launchWorker)
 	}
 
 	select {
@@ -1070,13 +1353,7 @@ func (c *Client) FindValue(ctx context.Context, key *Key, continuation ...*Conti
 		cond.L.Unlock()
 		return nil, nil, ctx.Err()
 	case val := <-result:
-		cond.L.Lock()
-		if !stopped {
-			stopped = true
-			cond.Broadcast()
-		}
-		cond.L.Unlock()
-		if val == nil {
+		if val.value == nil {
 			return nil, cont, ErrDHTValueIsNotFound
 		}
 
@@ -1086,33 +1363,28 @@ func (c *Client) FindValue(ctx context.Context, key *Key, continuation ...*Conti
 }
 
 func (c *Client) buildPriorityList(id []byte) *priorityList {
-	plistGood := newPriorityList(c.k+c.k/2, id)
-	plistBad := newPriorityList(c.k/2, id)
+	goodLimit := c.k + c.k/2
+	goodSeed := newNearestNodeSeed(id, goodLimit)
+	badSeed := newNearestNodeSeed(id, c.k/2)
 
 	for i := 255; i >= 0; i-- {
-		bucket := c.buckets[i]
-		knownNodes := bucket.getNodes()
-		for _, node := range knownNodes {
+		c.buckets[i].rangeNodes(func(node *dhtNode) {
 			if node == nil {
-				continue
+				return
 			}
 
 			if atomic.LoadInt32(&node.badScore) == 0 {
-				plistGood.Add(node)
+				goodSeed.Consider(node)
 			} else {
-				plistBad.Add(node)
+				badSeed.Consider(node)
 			}
-		}
+		})
 	}
 
-	// add K not good nodes to retry them if they can be better
-	for {
-		node, _ := plistBad.Get()
-		if node == nil {
-			break
-		}
-		plistGood.Add(node)
-	}
-
-	return plistGood
+	// Preserve the previous health policy: consider the nearest K+K/2 healthy
+	// nodes and up to K/2 unhealthy nodes, then keep the nearest K+K/2 overall.
+	plist := newPriorityList(goodLimit, id)
+	plist.addSeed(goodSeed.Sorted())
+	plist.addSeed(badSeed.Sorted())
+	return plist
 }

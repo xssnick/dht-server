@@ -73,6 +73,8 @@ To use another URL only when the file is missing:
 ./build/dht-server --global-config-url https://example.com/global.config.json
 ```
 
+Downloaded global configs are limited to 4 MiB and parsed before they replace the file on disk. A failed, invalid, or oversized refresh leaves the last known good file unchanged.
+
 ## Adding Your Node To Global Config
 
 Print this node as a signed `dht.static_nodes.nodes` array element:
@@ -91,7 +93,7 @@ Example usage:
 
 ## Configuration
 
-Config is JSON. Time values in the generated config are stored as seconds.
+Config is strict JSON: unknown fields are rejected so misspelled settings cannot silently fall back to defaults. Time values in the generated config are stored as seconds.
 
 Example:
 
@@ -139,9 +141,9 @@ Example:
 | `public_addr` | detected on first run | Public UDP address announced to DHT peers. Must be reachable from the internet for a public node. |
 | `private_key_seed` | generated | Base64-encoded 32-byte Ed25519 seed. This is the node identity. Keep it secret and back it up. |
 | `global_config_path` | `global.config.json` | Path to TON global config. Downloaded on startup if missing. |
-| `max_keys` | `3000000` | Maximum number of DHT values kept in memory and served. Old values are evicted when the limit is exceeded. |
-| `self_publish_ttl` | `3600` | TTL, in seconds, for the server's own DHT address record. |
-| `self_publish_interval` | `60` | Base interval, in seconds, for republishing the server's own address. The actual delay is jittered. |
+| `max_keys` | `3000000` | Maximum number of DHT values kept in memory and served. Must be greater than zero; old values are evicted when the limit is exceeded. |
+| `self_publish_ttl` | `3600` | TTL, in seconds, for the server's own DHT address record. Must not exceed the protocol limit of 3660 seconds and must cover twice `self_publish_interval` plus a 15-second safety margin. |
+| `self_publish_interval` | `60` | Base interval, in seconds, for republishing the server's own address. The actual delay is jittered between this value and just under twice this value. |
 
 ### `dht`
 
@@ -154,6 +156,8 @@ Example:
 | `fill_workers` | `4` | Periodic routing-fill lookup concurrency. |
 | `fill_crawl_queries` | `16` | Maximum DHT node queries per periodic target. |
 | `fill_interval` | `10` | Base periodic routing-fill interval in seconds. The actual delay is jittered. |
+
+Routing-fill limits are validated at startup: targets are capped at 4096, workers at 256, and crawl queries per target at 4096. Workers cannot exceed targets. The total query budgets are capped at 1,048,576 for startup fill and 65,536 for each periodic fill.
 
 ### `storage`
 
@@ -202,6 +206,10 @@ Exported application metrics include:
 | `dht_server_dht_queries_total` | Incoming DHT queries by `method` and `result`. Use `rate()` to calculate RPS. |
 | `dht_server_incoming_store_total` | Incoming `dht.store` admissions by result: `accepted`, `rate_limited`, `rejected`. |
 | `dht_server_local_store_total` | Local storage writes by result. |
+| `dht_server_storage_flush_total` | Persistent storage flush attempts by `result`. |
+| `dht_server_storage_flush_duration_seconds` | Histogram of persistent storage flush latency. |
+| `dht_server_self_publish_total` | Self-address publication attempts by `result`. |
+| `dht_server_self_publish_stored_nodes` | Histogram of nodes accepting each self-address publication. |
 
 RPS by DHT method:
 
