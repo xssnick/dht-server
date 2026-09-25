@@ -73,10 +73,18 @@ func Run(opts Options) (resultErr error) {
 		return errors.Join(err, cleanupError("close adnl gateway", gw.Close()))
 	}
 	gw.SetAddressList([]address.Address{addr})
+	gatewayAddresses := gw.GetAddressList()
 
 	baseStore, err := valuestore.Open(cfg.Storage.Path, cfg.MaxKeys, cfg.Storage.IsEnabled())
 	if err != nil {
 		return errors.Join(err, cleanupError("close adnl gateway", gw.Close()))
+	}
+	if err = baseStore.StoreADNLStartTime(gatewayAddresses.ReinitDate); err != nil {
+		return errors.Join(
+			fmt.Errorf("persist ADNL start time: %w", err),
+			cleanupError("close value store", baseStore.Close()),
+			cleanupError("close adnl gateway", gw.Close()),
+		)
 	}
 
 	var activePeersLen func() int
@@ -203,7 +211,7 @@ func Run(opts Options) (resultErr error) {
 	log.Info().Hex("public_key", pub).Msg("dht public key")
 
 	routingFillDone := startDHTRoutingFill(ctx, server, gw.GetID(), cfg.DHT)
-	selfPublishDone := startSelfPublishLoop(ctx, server, gw.GetAddressList(), key, cfg.SelfPublishTTL.Duration, cfg.SelfPublishInterval.Duration, metrics)
+	selfPublishDone := startSelfPublishLoop(ctx, server, gatewayAddresses, key, cfg.SelfPublishTTL.Duration, cfg.SelfPublishInterval.Duration, metrics)
 
 	if metricsHTTP == nil {
 		<-ctx.Done()

@@ -478,7 +478,10 @@ func (s *Server) storePreparedValue(ctx context.Context, val *Value, keyID []byt
 		return 0, fmt.Errorf("nil value")
 	}
 
-	nearest := s.collectNearestNodes(ctx, keyID)
+	nearest := s.collectNearestNodesForStore(ctx, keyID)
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("nearest-node lookup: %w", err)
+	}
 
 	storedLocally := false
 	if s.shouldStoreLocally(keyID, nearest) {
@@ -814,18 +817,16 @@ func (s *Server) absorbSenderNode(peer adnl.Peer, node *Node) {
 		return
 	}
 
-	// A matching routing descriptor was already signature-validated when it
-	// entered the table. The authenticated peer proves the same ID and dial
-	// address, so only promote the trusted descriptor; never retain fields from
-	// the unverified wire object on this fast path.
-	if s.markExistingNodeReadyIfMatches(id, addr, node.Version) {
+	// A matching descriptor was already validated. Keep it without treating
+	// this inbound packet as proof that outbound queries will succeed.
+	if s.hasMatchingNode(id, addr, node.Version) {
 		return
 	}
 
 	if err := node.validate(0, s.networkID); err != nil {
 		return
 	}
-	_, _ = s.addNodeChecked(node, true, true)
+	_, _ = s.addNodeChecked(node, false, true)
 }
 
 func (s *Server) callStoreHook(peer adnl.Peer, keyID []byte, value *Value) error {

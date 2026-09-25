@@ -300,10 +300,10 @@ func (c *Client) markNodeReady(node *dhtNode) {
 	c.buckets[affinity].addNode(node, true)
 }
 
-// markExistingNodeReadyIfMatches promotes only a descriptor that was already
-// accepted into the routing table. Holding the bucket lock across the match
-// and promotion makes the fast path atomic with descriptor replacement.
-func (c *Client) markExistingNodeReadyIfMatches(id []byte, addr string, version int32) bool {
+// hasMatchingNode avoids revalidating the signature of a descriptor already
+// accepted into the routing table. An inbound packet does not prove that an
+// outbound query to this node will succeed.
+func (c *Client) hasMatchingNode(id []byte, addr string, version int32) bool {
 	if len(id) != ed25519.PublicKeySize || len(c.selfID) != ed25519.PublicKeySize {
 		return false
 	}
@@ -317,46 +317,15 @@ func (c *Client) markExistingNodeReadyIfMatches(id []byte, addr string, version 
 		return false
 	}
 
-	// Authenticated queries overwhelmingly come from already-active nodes. A
-	// shared bucket lock keeps that path parallel while still making the
-	// descriptor match atomic with routing-table replacement.
 	bucket.mx.RLock()
+	defer bucket.mx.RUnlock()
 	if node, _ := findNodeInList(bucket.active, id); node != nil {
 		descriptor := node.descriptorSnapshot()
-		matched := descriptor.node != nil && descriptor.addr == addr && descriptor.version == version
-		if matched {
-			node.markPingSuccess()
-		}
-		bucket.mx.RUnlock()
-		return matched
+		return descriptor.node != nil && descriptor.addr == addr && descriptor.version == version
 	}
-	bucket.mx.RUnlock()
-
-	// A backup promotion mutates the bucket slices. Recheck after acquiring the
-	// write lock because maintenance may have promoted it in the meantime.
-	bucket.mx.Lock()
-	defer bucket.mx.Unlock()
-
-	if node, _ := findNodeInList(bucket.active, id); node != nil {
+	if node, _ := findNodeInList(bucket.backup, id); node != nil {
 		descriptor := node.descriptorSnapshot()
-		if descriptor.node == nil || descriptor.addr != addr || descriptor.version != version {
-			return false
-		}
-		node.markPingSuccess()
-		return true
-	}
-
-	if node, idx := findNodeInList(bucket.backup, id); node != nil {
-		descriptor := node.descriptorSnapshot()
-		if descriptor.node == nil || descriptor.addr != addr || descriptor.version != version {
-			return false
-		}
-		node.markPingSuccess()
-		if len(bucket.active) < bucket.k {
-			bucket.promoteBackupLocked(idx)
-			bucket.sortLocked()
-		}
-		return true
+		return descriptor.node != nil && descriptor.addr == addr && descriptor.version == version
 	}
 
 	return false
@@ -526,7 +495,10 @@ func (c *Client) storePreparedValue(ctx context.Context, val *Value, keyId []byt
 		return 0, fmt.Errorf("nil value")
 	}
 
-	nearest := c.collectNearestNodes(ctx, keyId)
+	nearest := c.collectNearestNodesForStore(ctx, keyId)
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("nearest-node lookup: %w", err)
+	}
 	if len(nearest) == 0 {
 		return 0, fmt.Errorf("no alive nodes found to store this key")
 	}
@@ -563,6 +535,9 @@ func (c *Client) storeValueToNodes(ctx context.Context, keyId []byte, val *Value
 	wg.Wait()
 
 	if stored == 0 {
+		if err := ctx.Err(); err != nil {
+			return 0, fmt.Errorf("store queries: %w", err)
+		}
 		return 0, fmt.Errorf("no alive nodes found to store this key")
 	}
 
@@ -588,7 +563,21 @@ func (c *Client) prepareStoreValuePayload(keyId []byte, val *Value) ([]byte, err
 }
 
 func (c *Client) collectNearestNodes(ctx context.Context, keyId []byte) []*dhtNode {
-	return c.queryNearestNodes(ctx, keyId, c.k, c.k*2, 0, true)
+	// Allow several fallback shortlists without letting a fast-failing table
+	// drive an unbounded number of outbound queries in one lookup.
+	return c.queryNearestNodes(ctx, keyId, c.k, c.k*2, c.k*8, true)
+}
+
+// Reserve one query timeout for sending Store after the nearest-node lookup.
+func (c *Client) collectNearestNodesForStore(ctx context.Context, keyId []byte) []*dhtNode {
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) <= queryTimeout {
+		return c.collectNearestNodes(ctx, keyId)
+	}
+
+	searchCtx, cancel := context.WithDeadline(ctx, deadline.Add(-queryTimeout))
+	defer cancel()
+	return c.collectNearestNodes(searchCtx, keyId)
 }
 
 func (c *Client) crawlNearestNodes(ctx context.Context, keyId []byte, maxQueries int) []*dhtNode {
@@ -627,6 +616,7 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 	attempts := make(map[nearestNodeID]uint8, maxPending)
 	search := newNearestNodeSearch(keyId, resultLimit, maxPending)
 	c.seedNearestNodeSearch(search)
+	seedExhausted := false
 
 	type queryResult struct {
 		node    *dhtNode
@@ -652,7 +642,19 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 				return
 			}
 
-			node := search.Next()
+			// Prefer untried routing entries to a second timeout against a
+			// known unresponsive node. Refill only when the bounded shortlist
+			// has no fresh candidate left.
+			node := search.next(false)
+			if node == nil && !seedExhausted {
+				if c.seedNearestNodeSearch(search) == 0 {
+					seedExhausted = true
+				}
+				node = search.next(false)
+			}
+			if node == nil {
+				node = search.Next()
+			}
 			if node == nil {
 				break
 			}
@@ -711,6 +713,12 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 	for {
 		launchQueries()
 		if returnWhenNearestComplete && search.CanReturn() {
+			if !seedExhausted && c.seedNearestNodeSearch(search) == 0 {
+				seedExhausted = true
+			}
+			if !search.CanReturn() {
+				continue
+			}
 			stopSearch()
 			return search.Results()
 		}
@@ -760,21 +768,30 @@ func (c *Client) queryNearestNodes(ctx context.Context, keyId []byte, resultLimi
 	return search.Results()
 }
 
-func (c *Client) seedNearestNodeSearch(search *nearestNodeSearch) {
+func (c *Client) seedNearestNodeSearch(search *nearestNodeSearch) int {
 	seed := newNearestNodeSeed(search.keyID, search.maxPending)
 	consider := func(node *dhtNode) {
-		seed.Consider(node)
+		if id, ok := nearestNodeIDOf(node); ok {
+			if _, known := search.known[id]; !known {
+				seed.Consider(node)
+			}
+		}
 	}
 	for i := 255; i >= 0; i-- {
 		c.buckets[i].rangeNodes(consider)
 	}
-	search.addSeed(seed.Sorted())
+	nodes := seed.Sorted()
+	for _, node := range nodes {
+		search.Add(node)
+	}
+	return len(nodes)
 }
 
 type nearestNodeState uint8
 
 const (
 	nearestNodePending nearestNodeState = iota
+	nearestNodeDeferred
 	nearestNodeInFlight
 	nearestNodeDone
 )
@@ -830,7 +847,7 @@ func (s *nearestNodeSearch) Add(node *dhtNode) bool {
 	s.known[id] = struct{}{}
 	s.byID[id] = item
 	s.insertItem(item)
-	s.trimPending()
+	s.rebalancePending()
 	return true
 }
 
@@ -851,6 +868,7 @@ func (s *nearestNodeSearch) addSeed(nodes []*dhtNode) {
 		s.byID[id] = item
 		s.items = append(s.items, item)
 	}
+	s.rebalancePending()
 }
 
 func (s *nearestNodeSearch) newItem(id nearestNodeID, node *dhtNode) *nearestNodeItem {
@@ -899,7 +917,7 @@ func (s *nearestNodeSearch) Retry(node *dhtNode) {
 	}
 	item.state = nearestNodePending
 	item.retry = true
-	s.trimPending()
+	s.rebalancePending()
 }
 
 func (s *nearestNodeSearch) Finish(node *dhtNode, success bool) {
@@ -909,6 +927,7 @@ func (s *nearestNodeSearch) Finish(node *dhtNode, success bool) {
 	}
 	s.removeItem(item)
 	item.state = nearestNodeDone
+	s.rebalancePending()
 	if !success || item.result || s.k <= 0 {
 		return
 	}
@@ -947,7 +966,7 @@ func (s *nearestNodeSearch) CanReturn() bool {
 	}
 
 	for _, item := range s.items {
-		if item.state == nearestNodePending || item.state == nearestNodeInFlight {
+		if item.state == nearestNodePending || item.state == nearestNodeDeferred || item.state == nearestNodeInFlight {
 			return !xorDistanceLess(s.keyID, item.node.adnlId, worst.node.adnlId)
 		}
 	}
@@ -972,17 +991,18 @@ func (s *nearestNodeSearch) worstResult() *nearestNodeItem {
 	return s.results[len(s.results)-1]
 }
 
-func (s *nearestNodeSearch) trimPending() {
-	pending := 0
-	for _, item := range s.items {
-		if item.state == nearestNodePending {
-			pending++
-		}
-	}
-	for i := len(s.items) - 1; i >= 0 && pending > s.maxPending; i-- {
-		if s.items[i].state == nearestNodePending {
-			s.dropItemAt(i)
-			pending--
+func (s *nearestNodeSearch) rebalancePending() {
+	slots := s.maxPending
+	for _, retry := range [...]bool{false, true} {
+		for _, item := range s.items {
+			if (item.state != nearestNodePending && item.state != nearestNodeDeferred) || item.retry != retry {
+				continue
+			}
+			item.state = nearestNodeDeferred
+			if slots > 0 {
+				item.state = nearestNodePending
+				slots--
+			}
 		}
 	}
 }

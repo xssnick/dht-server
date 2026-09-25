@@ -2,12 +2,18 @@ package dht
 
 import (
 	"bytes"
+	"context"
+	"crypto/ed25519"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sort"
 	"sync"
 	"testing"
+
+	"github.com/xssnick/tonutils-go/adnl"
+	"github.com/xssnick/tonutils-go/tl"
 )
 
 func TestSeedNearestNodeSearchMatchesFullSort(t *testing.T) {
@@ -127,8 +133,14 @@ func TestNearestNodeSearchRetryOrderingAndCaps(t *testing.T) {
 		t.Fatalf("fresh candidate = %x, want %x before retry", testNodeID(got), two.adnlId)
 	}
 	search.Finish(two, true)
+	for _, fresh := range []*dhtNode{three, four} {
+		if got := search.Next(); got != fresh {
+			t.Fatalf("fresh candidate = %x, want %x before retry", testNodeID(got), fresh.adnlId)
+		}
+		search.Finish(fresh, false)
+	}
 	if got := search.Next(); got != one {
-		t.Fatalf("retry candidate = %x, want %x", testNodeID(got), one.adnlId)
+		t.Fatalf("retry candidate = %x, want %x after fresh candidates", testNodeID(got), one.adnlId)
 	}
 	search.Finish(one, true)
 
@@ -181,6 +193,68 @@ func TestNearestNodeSearchInFlightCandidatePreventsEarlyReturn(t *testing.T) {
 	results := search.Results()
 	if len(results) != 2 || results[0] != one || results[1] != two {
 		t.Fatalf("results = %x, want [%x %x]", testNodeIDs(results), one.adnlId, two.adnlId)
+	}
+}
+
+func TestCollectNearestNodesFallsBackPastFailedShortlist(t *testing.T) {
+	client := newNearestSearchTestClient(6)
+	client.k = 2
+	client.a = 2
+	client.selfID = make([]byte, len(nearestNodeID{}))
+	client.gateway = &nearestLookupTestGateway{calls: make(map[string]int), successAddr: "5"}
+
+	for i := byte(1); i <= 5; i++ {
+		node := nearestSearchTestNode(i)
+		node.client = client
+		node.descriptor.addr = fmt.Sprint(i)
+		client.buckets[0].active = append(client.buckets[0].active, node)
+	}
+
+	nodes := client.collectNearestNodes(context.Background(), make([]byte, len(nearestNodeID{})))
+	if len(nodes) != 1 || nodes[0] != client.buckets[0].active[4] {
+		t.Fatalf("lookup results = %x, want fifth candidate", testNodeIDs(nodes))
+	}
+	if got := client.gateway.(*nearestLookupTestGateway).callCount("5"); got != 1 {
+		t.Fatalf("fallback candidate queried %d times, want 1", got)
+	}
+}
+
+func TestCollectNearestNodesCapsFailedQueries(t *testing.T) {
+	client := newNearestSearchTestClient(20)
+	client.k = 2
+	client.a = 2
+	client.selfID = make([]byte, len(nearestNodeID{}))
+	gateway := &nearestLookupTestGateway{calls: make(map[string]int)}
+	client.gateway = gateway
+	for i := byte(1); i <= 20; i++ {
+		node := nearestSearchTestNode(i)
+		node.client = client
+		node.descriptor.addr = fmt.Sprint(i)
+		client.buckets[0].active = append(client.buckets[0].active, node)
+	}
+
+	if nodes := client.collectNearestNodes(context.Background(), make([]byte, len(nearestNodeID{}))); len(nodes) != 0 {
+		t.Fatalf("failed lookup returned %d nodes", len(nodes))
+	}
+	gateway.mx.Lock()
+	defer gateway.mx.Unlock()
+	total := 0
+	for _, calls := range gateway.calls {
+		total += calls
+	}
+	if want := client.k * 8; total != want {
+		t.Fatalf("lookup sent %d queries, want cap %d", total, want)
+	}
+}
+
+func TestStorePreparedValueReportsCanceledLookup(t *testing.T) {
+	client := newNearestSearchTestClient(2)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := client.storePreparedValue(ctx, &Value{}, make([]byte, len(nearestNodeID{})))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("store error = %v, want context cancellation", err)
 	}
 }
 
@@ -344,3 +418,39 @@ func testNodeIDs(nodes []*dhtNode) [][]byte {
 	}
 	return ids
 }
+
+type nearestLookupTestGateway struct {
+	Gateway
+	mx          sync.Mutex
+	calls       map[string]int
+	successAddr string
+}
+
+func (g *nearestLookupTestGateway) RegisterClient(addr string, _ ed25519.PublicKey) (adnl.Peer, error) {
+	return &nearestLookupTestPeer{gateway: g, addr: addr}, nil
+}
+
+func (g *nearestLookupTestGateway) callCount(addr string) int {
+	g.mx.Lock()
+	defer g.mx.Unlock()
+	return g.calls[addr]
+}
+
+type nearestLookupTestPeer struct {
+	adnl.Peer
+	gateway *nearestLookupTestGateway
+	addr    string
+}
+
+func (p *nearestLookupTestPeer) Query(_ context.Context, _ tl.Serializable, result tl.Serializable) error {
+	p.gateway.mx.Lock()
+	p.gateway.calls[p.addr]++
+	p.gateway.mx.Unlock()
+	if p.addr != p.gateway.successAddr {
+		return errors.New("unavailable")
+	}
+	*result.(*any) = NodesList{}
+	return nil
+}
+
+func (p *nearestLookupTestPeer) Reinit() {}

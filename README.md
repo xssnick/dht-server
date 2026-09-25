@@ -83,7 +83,7 @@ Print this node as a signed `dht.static_nodes.nodes` array element:
 ./build/dht-server --print-signed
 ```
 
-The command reads `config.json`, loads or downloads `global.config.json`, prints JSON to stdout, and exits.
+The command reads `config.json`, loads or downloads `global.config.json`, prints JSON to stdout, and exits. With persistent storage enabled, it uses the last ADNL startup epoch saved in the Pebble database for the node and address-list versions. Stop the node before running this command because Pebble allows only one process to open the database. When storage is disabled or has no saved startup epoch yet, the command uses the current time.
 
 Example usage:
 

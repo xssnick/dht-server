@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 
 	"dht-server/internal/config"
 	"dht-server/internal/dht"
+	"dht-server/internal/valuestore"
 
 	"github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/keys"
@@ -71,8 +73,25 @@ func PrintSignedNode(ctx context.Context, configPath string, globalConfigURL str
 		return err
 	}
 
-	now := int32(time.Now().Unix())
-	node, err := buildSignedDHTNodeJSON(key, addr, networkID, now)
+	version := int32(time.Now().Unix())
+	if cfg.Storage.IsEnabled() {
+		store, openErr := valuestore.Open(cfg.Storage.Path, cfg.MaxKeys, true)
+		if openErr != nil {
+			return fmt.Errorf("open storage for print-signed (stop the node first): %w", openErr)
+		}
+		storedVersion, found, loadErr := store.LoadADNLStartTime()
+		closeErr := store.Close()
+		if loadErr != nil || closeErr != nil {
+			return errors.Join(
+				cleanupError("load ADNL start time", loadErr),
+				cleanupError("close value store", closeErr),
+			)
+		}
+		if found {
+			version = storedVersion
+		}
+	}
+	node, err := buildSignedDHTNodeJSON(key, addr, networkID, version)
 	if err != nil {
 		return err
 	}

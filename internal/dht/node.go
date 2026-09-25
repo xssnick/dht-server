@@ -71,7 +71,12 @@ func (l dhtNodeList) Less(i, j int) bool {
 	if iScore != jScore {
 		return iScore < jScore
 	}
-	return atomic.LoadInt64(&l[i].ping) < atomic.LoadInt64(&l[j].ping)
+	iPing := atomic.LoadInt64(&l[i].ping)
+	jPing := atomic.LoadInt64(&l[j].ping)
+	if iPing == 0 || jPing == 0 {
+		return iPing != 0 && jPing == 0
+	}
+	return iPing < jPing
 }
 
 func (c *Client) initNode(id []byte, addr string, node *Node) *dhtNode {

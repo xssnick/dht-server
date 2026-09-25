@@ -3,6 +3,7 @@ package valuestore
 import (
 	"container/heap"
 	"container/list"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ const (
 var (
 	valuePrefix      = []byte(valuePrefixText)
 	routingNodesKey  = []byte("routing:nodes")
+	adnlStartTimeKey = []byte("adnl:start-time")
 	ErrStoreClosed   = errors.New("value store is closing")
 	ErrCloseTimedOut = errors.New("value store close timed out")
 )
@@ -646,6 +648,65 @@ func (s *Store) StoreRoutingNodes(nodes []*dht.Node) error {
 		return fmt.Errorf("write dht peers: %w", err)
 	}
 	s.dbDirty.Store(true)
+	return nil
+}
+
+func (s *Store) LoadADNLStartTime() (int32, bool, error) {
+	s.flushMx.Lock()
+	defer s.flushMx.Unlock()
+
+	if s.db == nil {
+		return 0, false, nil
+	}
+	if s.isClosing() {
+		return 0, false, ErrStoreClosed
+	}
+
+	data, closer, err := s.db.Get(adnlStartTimeKey)
+	if errors.Is(err, storage.ErrNotFound) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("read ADNL start time: %w", err)
+	}
+	defer closer.Close()
+
+	if len(data) != 4 {
+		return 0, false, fmt.Errorf("invalid stored ADNL start time length %d", len(data))
+	}
+	startedAt := int32(binary.LittleEndian.Uint32(data))
+	if startedAt <= 0 {
+		return 0, false, fmt.Errorf("invalid stored ADNL start time %d", startedAt)
+	}
+	return startedAt, true, nil
+}
+
+func (s *Store) StoreADNLStartTime(startedAt int32) error {
+	if startedAt <= 0 {
+		return fmt.Errorf("invalid ADNL start time %d", startedAt)
+	}
+
+	s.flushMx.Lock()
+	defer s.flushMx.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	if s.isClosing() {
+		return ErrStoreClosed
+	}
+
+	var data [4]byte
+	binary.LittleEndian.PutUint32(data[:], uint32(startedAt))
+	if err := s.db.Set(adnlStartTimeKey, data[:], s.writeOptions); err != nil {
+		return fmt.Errorf("write ADNL start time: %w", err)
+	}
+	s.dbDirty.Store(true)
+	// WAL is disabled, so flush the startup marker synchronously. This keeps it
+	// available after an ungraceful shutdown, before regular maintenance runs.
+	if err := s.db.Flush(); err != nil {
+		return fmt.Errorf("flush ADNL start time: %w", err)
+	}
+	s.dbDirty.Store(false)
 	return nil
 }
 

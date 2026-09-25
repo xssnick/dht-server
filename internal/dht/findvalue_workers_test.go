@@ -142,6 +142,38 @@ func TestNearestNodeCancellationJoinsQueryWorkers(t *testing.T) {
 	}
 }
 
+func TestStoreLookupReservesTimeForStoreQueries(t *testing.T) {
+	peer := &blockingFindValuePeer{
+		started:        make(chan struct{}),
+		cancelObserved: make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	close(peer.release)
+	client := newFindValueWorkerTestClient(&findValueTestGateway{peer: peer})
+	id := make([]byte, len(nearestNodeID{}))
+	id[len(id)-1] = 1
+	client.buckets[0].active = append(client.buckets[0].active, &dhtNode{
+		adnlId: id,
+		client: client,
+		descriptor: dhtNodeDescriptor{
+			addr:      "127.0.0.1:1",
+			serverKey: make(ed25519.PublicKey, ed25519.PublicKeySize),
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout+time.Second)
+	defer cancel()
+	client.collectNearestNodesForStore(ctx, make([]byte, len(nearestNodeID{})))
+	select {
+	case <-peer.cancelObserved:
+	default:
+		t.Fatal("nearest-node query was not stopped at the reserved store deadline")
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("store context expired with lookup: %v", err)
+	}
+}
+
 func TestAddValidatedNodeStillEnforcesVersion(t *testing.T) {
 	client := newFindValueWorkerTestClient(nil)
 	for i := range client.selfID {

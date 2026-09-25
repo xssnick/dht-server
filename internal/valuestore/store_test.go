@@ -171,6 +171,71 @@ func TestStoreRoutingNodesNoopWhenStorageDisabled(t *testing.T) {
 	}
 }
 
+func TestStorePersistsADNLStartTime(t *testing.T) {
+	dir := t.TempDir()
+	const startedAt = int32(1_783_864_226)
+
+	store, err := Open(dir, 3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.StoreADNLStartTime(startedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dir, 3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	got, found, err := reopened.LoadADNLStartTime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Fatal("stored ADNL start time was not found")
+	}
+	if got != startedAt {
+		t.Fatalf("ADNL start time = %d, want %d", got, startedAt)
+	}
+}
+
+func TestStoreADNLStartTimeNoopWhenStorageDisabled(t *testing.T) {
+	store, err := Open("", 3, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.StoreADNLStartTime(1_783_864_226); err != nil {
+		t.Fatal(err)
+	}
+	_, found, err := store.LoadADNLStartTime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found {
+		t.Fatal("ADNL start time was found with storage disabled")
+	}
+}
+
+func TestStoreRejectsCorruptADNLStartTime(t *testing.T) {
+	store, err := Open(t.TempDir(), 3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err = store.db.Set(adnlStartTimeKey, []byte{1}, storage.NoSync); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = store.LoadADNLStartTime(); err == nil {
+		t.Fatal("expected corrupt ADNL start time to fail")
+	}
+}
+
 func TestStoreSkipsAndDeletesCorruptPersistedValue(t *testing.T) {
 	dir := t.TempDir()
 	keyID := bytes.Repeat([]byte{9}, storeKeySize)

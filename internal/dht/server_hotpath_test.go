@@ -84,8 +84,11 @@ func TestAbsorbSenderNodeUsesTrustedMatchingDescriptor(t *testing.T) {
 	peer := &hotPathPeer{id: id, remoteAddr: "127.0.0.1:30303"}
 	server.absorbSenderNode(peer, incoming)
 
-	if active, _ := client.buckets[affinity].nodeCounts(); active != 1 {
-		t.Fatalf("matching authenticated node was not promoted: active=%d", active)
+	if active, backup := client.buckets[affinity].nodeCounts(); active != 0 || backup != 1 {
+		t.Fatalf("inbound node became active without an outbound query: active=%d backup=%d", active, backup)
+	}
+	if stored.isReady() || atomic.LoadInt64(&stored.lastPingAt) != 0 {
+		t.Fatal("inbound packet reset outbound reachability state")
 	}
 	descriptor := stored.descriptorSnapshot()
 	if descriptor.version != trusted.Version || len(descriptor.node.AddrList.Addresses) != 1 {
@@ -101,6 +104,13 @@ func TestAbsorbSenderNodeUsesTrustedMatchingDescriptor(t *testing.T) {
 	server.absorbSenderNode(peer, newer)
 	if got := stored.descriptorVersion(); got != trusted.Version {
 		t.Fatalf("unverified newer descriptor was absorbed: version=%d", got)
+	}
+
+	client.markNodeReady(stored)
+	verifiedAt := atomic.LoadInt64(&stored.lastPingAt)
+	server.absorbSenderNode(peer, incoming)
+	if got := atomic.LoadInt64(&stored.lastPingAt); got != verifiedAt {
+		t.Fatal("inbound packet postponed the next outbound reachability check")
 	}
 }
 

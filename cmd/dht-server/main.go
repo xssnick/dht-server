@@ -20,7 +20,11 @@ func main() {
 	globalConfigURL := flag.String("global-config-url", config.DefaultGlobalConfigURL, "global config URL used when global_config_path does not exist")
 	globalConfigReplaceURL := flag.String("global-config", "", "download TON global config from URL and replace the configured file before start")
 	skipConfigCheck := flag.Bool("skip-cfg-check", false, "continue startup after creating a missing config file")
-	printSigned := flag.Bool("print-signed", false, "print this node as a signed dht.static_nodes.nodes JSON element and exit")
+	printSigned := flag.Bool(
+		"print-signed",
+		false,
+		"print this node as a signed dht.static_nodes.nodes JSON element and exit; stop the node first when storage is enabled",
+	)
 	version := flag.Bool("version", false, "print build version and exit")
 	verbosity := flag.String("verbosity", "info", "log verbosity: trace, debug, info, warn, error")
 	logTypes := flag.String("log-types", "", "component log verbosity overrides, comma-separated: dht=debug,server=warn")
